@@ -160,11 +160,13 @@ claude mcp add --scope user hgp -- python -m hgp.server
 gemini mcp add --scope user hgp python -m hgp.server
 ```
 
-**Antigravity CLI (`agy`):**
+**Antigravity CLI (`agy`) / Antigravity 2.0:**
 
 ```bash
-agy mcp add hgp python -m hgp.server
+agy mcp add hgp -- python -m hgp.server --multi-repo
 ```
+
+> Antigravity Desktop launches a single global MCP server from `/`. Passing `--multi-repo` (installed automatically by `hgp install --agy`) enables dynamic per-repository routing across workspaces, while Claude Code, Codex, Gemini CLI, and ZCode continue using single-repository binding with no configuration or schema changes.
 
 **Codex** — add to `.codex/config.toml`:
 
@@ -400,13 +402,14 @@ If a linked worktree already contains its own `.hgp/hgp.db`, the server pauses b
 - **Restore/import**: `hgp restore` and `hgp import` run inside a linked worktree replace history for every worktree, so they require `--shared` to confirm.
 - **Hooks**: `hgp install` / `hgp install-hooks` also install `hgp_paths.py` next to the hook scripts. A hook file that differs from the bundled one is backed up as `<name>.bak-<timestamp>` before being replaced. List them with `hgp hook-backups [--local]`; delete older ones with `hgp hook-backups --prune [--keep N] [--dry-run]` (keeps the newest per hook file by default; only backups of HGP's own hook files are touched).
 
-One server process is bound to one store.
+One server process is bound to one store by default. When started with `--multi-repo` (or `HGP_MULTI_REPO=1`), the server dynamically routes each call to the target repository's `.hgp/` store (via `file_path` for file tools, or the optional `project_root` parameter for non-file tools).
 
 ### Environment variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HGP_PROJECT_ROOT` | _(auto)_ | Override project root (default: nearest `.git` from cwd, then `cwd`) |
+| `HGP_PROJECT_ROOT` | _(auto)_ | Override project root (default: nearest `.git` from cwd, then `cwd`; fallback when `--multi-repo` is active and no explicit path is given) |
+| `HGP_MULTI_REPO` | _(unset)_ | Set to `1` (or pass `--multi-repo`) to route calls across multiple repositories in one server process |
 | `HGP_HOOK_BLOCK` | _(unset: the policy file decides)_ | Trusted, wins over `.hgp/hook-policy`: `0` advisory, `strict` strict (files and shell), any other value (`1`, `block`, ...) block (native file tools). Gemini hooks accept only `1` |
 | `HGP_HOOK_ASK` | _(unset)_ | Native-write prompt in a session that used HGP. Claude hook: asks only if unset or `1`, any other value keeps warnings. agy hook: unset/`1`/`force` give `force_ask`, `ask` gives `ask`, `0` disables, anything else gives `force_ask` |
 
@@ -418,6 +421,8 @@ One server process is bound to one store.
 hgp
 # or
 python -m hgp.server
+# or, for global multi-workspace hosts (e.g. Antigravity Desktop):
+hgp --multi-repo
 ```
 
 HGP uses stdio transport and is compatible with any MCP-compliant host.

@@ -429,6 +429,7 @@ def test_install_mcp_claude_global(tmp_path):
     cmd = mock_run.call_args[0][0]
     assert "--scope=user" in cmd
     assert "hgp" in cmd
+    assert "--multi-repo" not in cmd
 
 
 def test_install_mcp_claude_local(tmp_path):
@@ -438,6 +439,7 @@ def test_install_mcp_claude_local(tmp_path):
     assert ok
     cmd = mock_run.call_args[0][0]
     assert "--scope=local" in cmd
+    assert "--multi-repo" not in cmd
 
 
 def test_install_mcp_cli_missing():
@@ -462,6 +464,16 @@ def test_install_mcp_gemini_local():
     assert ok
     cmd = mock_run.call_args[0][0]
     assert "--scope=project" in cmd
+    assert "--multi-repo" not in cmd
+
+
+def test_install_mcp_codex_global_omits_multi_repo():
+    with patch("shutil.which", return_value="/usr/bin/codex"), \
+         patch("subprocess.run", side_effect=_mock_subprocess_ok) as mock_run:
+        ok, _ = _install_mcp("codex", "global", "/usr/bin/python3")
+    assert ok
+    cmd = mock_run.call_args[0][0]
+    assert "--multi-repo" not in cmd
 
 
 # ── _install (top-level dispatcher) ──────────────────────────
@@ -770,7 +782,9 @@ def test_install_mcp_agy_global():
         ok, msg = _install_mcp("agy", "global", "/usr/bin/python3")
     assert (ok, msg) == (True, "registered")
     mock_which.assert_called_with("agy")
-    assert mock_run.call_args[0][0] == ["/opt/agy", "mcp", "add", "hgp", "/usr/bin/python3", "-m", "hgp.server"]
+    assert mock_run.call_args[0][0] == [
+        "/opt/agy", "mcp", "add", "hgp", "--", "/usr/bin/python3", "-m", "hgp.server", "--multi-repo",
+    ]
 
 
 def test_install_mcp_agy_cli_missing_and_error():

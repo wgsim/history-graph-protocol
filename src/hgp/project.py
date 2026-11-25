@@ -27,21 +27,8 @@ class PathOutsideRootError(ValueError):
     """Raised when a file_path resolves outside the project root."""
 
 
-def find_project_root(start: Path) -> Path:
-    """Return project root by env var override or .git traversal.
-
-    Resolution order:
-    1. HGP_PROJECT_ROOT environment variable (if set and is a directory)
-    2. Walk up from `start` to find nearest .git directory
-    3. Raise ProjectRootError if neither found
-    """
-    env = os.environ.get("HGP_PROJECT_ROOT")
-    if env:
-        p = Path(env).resolve()
-        if p.is_dir():
-            return p
-        raise ProjectRootError(f"HGP_PROJECT_ROOT={env!r} is not a directory")
-
+def find_git_root(start: Path) -> Path:
+    """Walk up from `start` to find nearest .git entry, else raise ProjectRootError."""
     current = start.resolve()
     for candidate in [current, *current.parents]:
         if (candidate / ".git").exists():
@@ -51,6 +38,25 @@ def find_project_root(start: Path) -> Path:
         f"No .git directory found above {current}. "
         "Set HGP_PROJECT_ROOT to specify the project root explicitly."
     )
+
+
+def find_project_root(start: Path, *, ignore_env: bool = False) -> Path:
+    """Return project root by env var override or .git traversal.
+
+    Resolution order:
+    1. HGP_PROJECT_ROOT environment variable (if set, is a directory, and ignore_env is False)
+    2. Walk up from `start` to find nearest .git directory
+    3. Raise ProjectRootError if neither found
+    """
+    if not ignore_env:
+        env = os.environ.get("HGP_PROJECT_ROOT")
+        if env:
+            p = Path(env).resolve()
+            if p.is_dir():
+                return p
+            raise ProjectRootError(f"HGP_PROJECT_ROOT={env!r} is not a directory")
+
+    return find_git_root(start)
 
 
 def read_worktree_id(gitdir: Path) -> str | None:

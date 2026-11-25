@@ -1,6 +1,8 @@
 # HGP Tools Reference
 
-This document is the complete API reference for all 18 MCP tools exposed by the History Graph Protocol (HGP) server. Each tool is documented with its parameters, return values, error codes, and a minimal usage example. For setup and quick-start instructions, see the [README](../README.md).
+This document is the complete API reference for the MCP tools exposed by the History Graph Protocol (HGP) server. Each tool is documented with its parameters, return values, error codes, and a minimal usage example. For setup and quick-start instructions, see the [README](../README.md).
+
+> **Multi-repo mode (`--multi-repo` / `HGP_MULTI_REPO=1`):** Every tool also accepts an optional trailing `project_root` (`string | null`, default `null`) parameter when the server runs in multi-repo mode (hidden from `tools/list` in default single-repo mode). File tools infer the repository from `file_path` automatically; non-file tools use `project_root` (falling back to `HGP_PROJECT_ROOT` or `cwd` if inside a repository, otherwise returning `PROJECT_ROOT_REQUIRED`).
 
 ---
 
@@ -1148,6 +1150,7 @@ The following table consolidates all error codes across all tools.
 | `AMBIGUOUS_MATCH` | `hgp_edit_file` | `old_string` appears more than once |
 | `HGP_INTERNAL_PATH` | V4 file tools | Path contains a `.hgp` directory segment; any `.hgp/` location is reserved for HGP internals |
 | `PATH_OUTSIDE_ROOT` | V4 file tools | File path resolves outside the project root |
-| `PROJECT_ROOT_NOT_FOUND` | V4 file tools | No `.git` directory found and `HGP_PROJECT_ROOT` not set |
-| `CROSS_REPO_OPERATION` | V4 file tools | File belongs to a different repository than the one this server process is bound to; start a separate HGP server for that project |
+| `PROJECT_ROOT_NOT_FOUND` | V4 file tools / multi-repo tools | No `.git` directory found and `HGP_PROJECT_ROOT` not set (or `project_root` is invalid) |
+| `PROJECT_ROOT_REQUIRED` | Multi-repo mode | Server is running with `--multi-repo` outside a repository (e.g. `cwd=/`) and no `project_root` or absolute repo `file_path` was supplied |
+| `CROSS_REPO_OPERATION` | V4 file tools / `project_root` checks | File belongs to a different repository than the one this server process (or explicit `project_root`) is bound to |
 | `INVALID_PARENT_OP_ID` | `hgp_delete_file`, `hgp_move_file` | `previous_op_id` supplied but does not exist in HGP |

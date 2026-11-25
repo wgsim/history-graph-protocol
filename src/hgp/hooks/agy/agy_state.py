@@ -21,6 +21,7 @@ put into a prompt.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections.abc import Iterable
@@ -186,7 +187,12 @@ def _context_root_op(hgp_dir: Path, conversation: str) -> str | None:
     return value if isinstance(value, str) and _OP_ID.fullmatch(value) else None
 
 
-def subagent_prompt(args: dict[str, Any], conversation: object, dirs: Iterable[Path]) -> str | None:
+def subagent_prompt(
+    args: dict[str, Any],
+    conversation: object,
+    dirs: Iterable[Path],
+    project_root: Path | None = None,
+) -> str | None:
     """The subagent's ``Prompt`` with the parent session's root op id in front, or None to leave it.
 
     None when there is no usable prompt, the prompt already starts with the prefix, the subagent
@@ -204,10 +210,16 @@ def subagent_prompt(args: dict[str, Any], conversation: object, dirs: Iterable[P
     conv = conversation_id(conversation)
     if conv is None:
         return None
+    root_clause = ""
+    if project_root is not None:
+        root_str = str(project_root.resolve())
+        if root_str and all(ch.isprintable() for ch in root_str):
+            root_clause = f", and pass project_root={json.dumps(root_str)} to non-file HGP tools"
     for hgp_dir in dirs:
         op = _context_root_op(hgp_dir, conv)
         if op is not None:
             return (
-                f'{ROOT_PREFIX} {op}. Use parent_op_ids=["{op}"] for all hgp_* calls in this subagent.\n\n{prompt}'
+                f'{ROOT_PREFIX} {op}. Use parent_op_ids=["{op}"] for all hgp_* calls in this subagent'
+                f"{root_clause}.\n\n{prompt}"
             )
     return None

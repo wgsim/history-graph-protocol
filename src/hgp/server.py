@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
 import json
 import logging
@@ -10,13 +11,16 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, cast
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import Tool as MCPTool
 from pydantic import ValidationError
 
 from hgp.cas import CAS
@@ -36,6 +40,7 @@ from hgp.project import (
     canonical_file_path,
     current_branch,
     ensure_worktree_id,
+    find_git_root,
     find_project_root,
     find_storage_root,
 )
@@ -55,7 +60,43 @@ _MAX_SUBGRAPH_DEPTH = 500
 
 # ── Server initialization ───────────────────────────────────
 
-mcp = FastMCP("hgp")
+_MAX_MULTI_REPO_CONTEXTS = 32
+_multi_repo_flag: bool = False
+
+
+def _is_multi_repo() -> bool:
+    """Whether multi-repo dynamic routing is active (--multi-repo or HGP_MULTI_REPO=1)."""
+    if os.environ.get("HGP_GLOBAL_MODE"):
+        return False
+    if _multi_repo_flag:
+        return True
+    return os.environ.get("HGP_MULTI_REPO", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+class _HGPFastMCP(FastMCP):
+    """Hide multi-repo-only parameters from MCP clients in standard single-repo mode."""
+
+    async def list_tools(self) -> list[MCPTool]:
+        tools = await super().list_tools()
+        if _is_multi_repo():
+            return tools
+        filtered: list[MCPTool] = []
+        for tool in tools:
+            props = tool.inputSchema.get("properties")
+            if isinstance(props, dict) and "project_root" in props:
+                typed_props = cast(dict[str, Any], props)
+                new_props = {k: v for k, v in typed_props.items() if k != "project_root"}
+                new_schema: dict[str, Any] = {**tool.inputSchema, "properties": new_props}
+                req = new_schema.get("required")
+                if isinstance(req, list):
+                    typed_req = cast(list[Any], req)
+                    new_schema["required"] = [r for r in typed_req if r != "project_root"]
+                tool = tool.model_copy(update={"inputSchema": new_schema})
+            filtered.append(tool)
+        return filtered
+
+
+mcp = _HGPFastMCP("hgp")
 
 
 @dataclass
@@ -75,6 +116,8 @@ class HGPContext:
 
 
 _ctx: HGPContext | None = None
+_contexts: OrderedDict[Path, HGPContext] = OrderedDict()
+_context_lock = threading.RLock()
 
 
 def _existing_history_dir(project_root: Path, storage_root: Path) -> Path:
@@ -91,73 +134,132 @@ class LegacyWorktreeHistoryError(RuntimeError):
     pass
 
 
-def _get_context() -> HGPContext:
-    """Return (and lazily create) the server context singleton.
+def _is_context_live(ctx: HGPContext) -> bool:
+    """Return True if the context's checkout dir and SQLite store file are still live."""
+    if ctx.storage_root is None or ctx.db_identity is None:
+        return True
+    if ctx.project_root is not None and not ctx.project_root.is_dir():
+        return False
+    try:
+        current = (ctx.storage_root / ".hgp" / "hgp.db").stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return os.path.samestat(current, ctx.db_identity)
 
-    Resolves project root and initializes all components in one step.
+
+def _close_all_contexts() -> None:
+    """Close all open SQLite handles on server shutdown."""
+    global _ctx
+    with _context_lock:
+        if _ctx is not None:
+            try:
+                _ctx.db.close()
+            except Exception:
+                pass
+            _ctx = None
+        while _contexts:
+            _, ctx = _contexts.popitem(last=False)
+            try:
+                ctx.db.close()
+            except Exception:
+                pass
+
+
+atexit.register(_close_all_contexts)
+
+
+def _build_context(project_root: Path | None, storage_root: Path | None) -> HGPContext:
+    """Initialize database, CAS, lease manager, and reconciler for a repository."""
+    hgp_dir = (storage_root / ".hgp") if storage_root else (Path.home() / ".hgp")
+    if storage_root is not None and project_root is not None:
+        existing = _existing_history_dir(project_root, storage_root)
+        if existing != hgp_dir:
+            raise LegacyWorktreeHistoryError(
+                f"Legacy worktree history found at {existing}. Stop older HGP servers, "
+                "run 'hgp export <new-directory>' here and verify the snapshot. "
+                f"Move {existing} to an archive location before using shared history at {hgp_dir}."
+            )
+    hgp_content_dir = hgp_dir / ".hgp_content"
+    db = Database(hgp_dir / "hgp.db")
+    try:
+        hgp_dir.mkdir(parents=True, exist_ok=True)
+        hgp_content_dir.mkdir(exist_ok=True)
+        db.initialize()
+        if storage_root is not None:
+            # Global mode keeps absolute keys (one DB spans many repositories).
+            source_root = (_read_project_meta(hgp_dir) or {}).get("file_path_root")
+            migration_root = (
+                Path(source_root)
+                if isinstance(source_root, str) and Path(source_root).is_absolute()
+                else storage_root
+            )
+            db.relativize_file_paths(
+                migration_root,
+                backup_path=hgp_dir / f"hgp.db.pre-v6-{time.time_ns()}.bak",
+            )
+        cas = CAS(hgp_content_dir)
+        lease_mgr = LeaseManager(db)
+        reconciler = Reconciler(db, cas, hgp_content_dir, project_root=project_root)
+        db.expire_leases()
+        db.commit()
+        db_identity = (hgp_dir / "hgp.db").stat()
+        startup_report = reconciler.reconcile()
+        if startup_report.errors:
+            _log.warning("startup reconcile reported errors: %s", startup_report.errors)
+    except Exception:
+        db.close()
+        raise
+    return HGPContext(
+        db=db, cas=cas, lease_mgr=lease_mgr, reconciler=reconciler,
+        project_root=project_root, storage_root=storage_root, db_identity=db_identity,
+    )
+
+
+def _get_context(project_root: Path | None = None) -> HGPContext:
+    """Return (and lazily create) a server context.
+
+    When ``project_root`` is None (single-repo default), returns the process-wide
+    singleton ``_ctx``. When ``project_root`` is given (multi-repo mode), returns
+    a cached context from the bounded LRU pool keyed by resolved checkout root.
     """
     global _ctx
-    if _ctx is None:
-        if os.environ.get("HGP_GLOBAL_MODE"):
-            project_root = None
-            storage_root = None
-        else:
-            try:
-                project_root = find_project_root(Path.cwd())
-                storage_root = find_storage_root(project_root)
-            except ProjectRootError:
-                project_root = Path.cwd()
-                storage_root = project_root
-                _log.warning(
-                    "No .git repository found from cwd; using cwd-local store %s/.hgp/. "
-                    "Run from inside a git repository for repo-local storage, or set "
-                    "HGP_PROJECT_ROOT to specify a root explicitly.",
-                    project_root,
-                )
-        hgp_dir = (storage_root / ".hgp") if storage_root else (Path.home() / ".hgp")
-        if storage_root is not None and project_root is not None:
-            existing = _existing_history_dir(project_root, storage_root)
-            if existing != hgp_dir:
-                raise LegacyWorktreeHistoryError(
-                    f"Legacy worktree history found at {existing}. Stop older HGP servers, "
-                    "run 'hgp export <new-directory>' here and verify the snapshot. "
-                    f"Move {existing} to an archive location before using shared history at {hgp_dir}."
-                )
-        hgp_content_dir = hgp_dir / ".hgp_content"
-        db = Database(hgp_dir / "hgp.db")
-        try:
-            hgp_dir.mkdir(parents=True, exist_ok=True)
-            hgp_content_dir.mkdir(exist_ok=True)
-            db.initialize()
-            if storage_root is not None:
-                # Global mode keeps absolute keys (one DB spans many repositories).
-                source_root = (_read_project_meta(hgp_dir) or {}).get("file_path_root")
-                migration_root = (
-                    Path(source_root)
-                    if isinstance(source_root, str) and Path(source_root).is_absolute()
-                    else storage_root
-                )
-                db.relativize_file_paths(
-                    migration_root,
-                    backup_path=hgp_dir / f"hgp.db.pre-v6-{time.time_ns()}.bak",
-                )
-            cas = CAS(hgp_content_dir)
-            lease_mgr = LeaseManager(db)
-            reconciler = Reconciler(db, cas, hgp_content_dir, project_root=project_root)
-            db.expire_leases()
-            db.commit()
-            db_identity = (hgp_dir / "hgp.db").stat()
-            startup_report = reconciler.reconcile()
-            if startup_report.errors:
-                _log.warning("startup reconcile reported errors: %s", startup_report.errors)
-        except Exception:
-            db.close()
-            raise
-        _ctx = HGPContext(
-            db=db, cas=cas, lease_mgr=lease_mgr, reconciler=reconciler,
-            project_root=project_root, storage_root=storage_root, db_identity=db_identity,
-        )
-    return _ctx
+    if project_root is None:
+        if _ctx is None:
+            if os.environ.get("HGP_GLOBAL_MODE"):
+                resolved_root = None
+                storage_root = None
+            else:
+                try:
+                    resolved_root = find_project_root(Path.cwd())
+                    storage_root = find_storage_root(resolved_root)
+                except ProjectRootError:
+                    resolved_root = Path.cwd()
+                    storage_root = resolved_root
+                    _log.warning(
+                        "No .git repository found from cwd; using cwd-local store %s/.hgp/. "
+                        "Run from inside a git repository for repo-local storage, or set "
+                        "HGP_PROJECT_ROOT to specify a root explicitly.",
+                        resolved_root,
+                    )
+            _ctx = _build_context(resolved_root, storage_root)
+        return _ctx
+
+    key = project_root.resolve()
+    with _context_lock:
+        if key in _contexts:
+            cached = _contexts[key]
+            if _is_context_live(cached):
+                _contexts.move_to_end(key)
+                return cached
+            _contexts.pop(key)
+            cached.db.close()
+        storage_root = find_storage_root(key)
+        ctx = _build_context(key, storage_root)
+        while len(_contexts) >= _MAX_MULTI_REPO_CONTEXTS:
+            _, oldest = _contexts.popitem(last=False)
+            oldest.db.close()
+        _contexts[key] = ctx
+        return ctx
 
 
 def _check_file_project(file_root: Path, ctx: HGPContext) -> dict[str, Any] | None:
@@ -234,6 +336,210 @@ def _present_ops(ops: list[dict[str, Any]], ctx: HGPContext) -> list[dict[str, A
     return out
 
 
+def _resolve_explicit_project_root(raw_root: str) -> Path:
+    """Resolve an explicit ``project_root`` argument to a checkout root."""
+    if not raw_root or not raw_root.strip():
+        raise ProjectRootError("project_root must not be empty")
+    candidate = Path(raw_root).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    resolved = candidate.resolve()
+    if not resolved.exists():
+        raise ProjectRootError(f"project_root does not exist: {raw_root!r}")
+    start = resolved if resolved.is_dir() else resolved.parent
+    try:
+        return find_git_root(start)
+    except ProjectRootError:
+        if resolved.is_dir():
+            return resolved
+        raise
+
+
+def _resolve_default_multi_repo_root() -> tuple[Path | None, dict[str, Any] | None]:
+    """Infer a repository root in --multi-repo mode when no explicit argument names one."""
+    if env := os.environ.get("HGP_PROJECT_ROOT"):
+        p = Path(env).resolve()
+        if p.is_dir():
+            return p, None
+        return None, {
+            "error": "PROJECT_ROOT_NOT_FOUND",
+            "message": f"HGP_PROJECT_ROOT={env!r} is not a directory",
+        }
+    try:
+        return find_git_root(Path.cwd()), None
+    except ProjectRootError:
+        cwd = Path.cwd().resolve()
+        if (cwd / ".hgp").is_dir():
+            return cwd, None
+    return None, {
+        "error": "PROJECT_ROOT_REQUIRED",
+        "message": (
+            f"This HGP server is running in --multi-repo mode and no repository root "
+            f"could be inferred from cwd ({Path.cwd()}). Pass project_root=\"<path-to-repo>\" explicitly."
+        ),
+    }
+
+
+def _anchor_relative_path(raw_path: str, base_root: Path) -> Path:
+    """Resolve a relative path against cwd when inside ``base_root``, else against ``base_root``."""
+    p = Path(raw_path)
+    if p.is_absolute():
+        return p
+    try:
+        cwd = Path.cwd().resolve()
+        cwd.relative_to(base_root.resolve())
+        return cwd / p
+    except ValueError:
+        return base_root / p
+
+
+def _resolve_tool_context(
+    mutation: bool,
+    project_root: str | None = None,
+    file_path: str | None = None,
+) -> tuple[HGPContext | None, dict[str, Any] | None]:
+    """Validate mode/initialization and return the target HGPContext (or an error dict)."""
+    if not _is_multi_repo():
+        if (early := _check_mode(mutation=mutation)) is not None:
+            return None, early
+        ctx = _get_context()
+        if project_root is not None and ctx.project_root is not None:
+            try:
+                explicit = _resolve_explicit_project_root(project_root)
+            except ProjectRootError as exc:
+                return None, {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(exc)}
+            err = _check_file_project(explicit, ctx) if mutation else _check_history_project(explicit, ctx)
+            if err is not None:
+                return None, err
+        return ctx, None
+
+    target_root: Path | None
+    if project_root is not None:
+        try:
+            target_root = _resolve_explicit_project_root(project_root)
+        except ProjectRootError as exc:
+            return None, {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(exc)}
+    elif file_path is not None and Path(file_path).is_absolute():
+        try:
+            target_root = find_git_root(Path(file_path).parent)
+        except ProjectRootError:
+            target_root, err = _resolve_default_multi_repo_root()
+            if err is not None:
+                return None, err
+    else:
+        target_root, err = _resolve_default_multi_repo_root()
+        if err is not None:
+            return None, err
+
+    assert target_root is not None
+    if (early := _check_mode(mutation=mutation, project_root=target_root)) is not None:
+        return None, early
+    return _get_context(target_root), None
+
+
+def _resolve_file_tool(
+    file_path: str,
+    mutation: bool,
+    project_root: str | None = None,
+) -> tuple[tuple[HGPContext, Path, Path, str] | None, dict[str, Any] | None]:
+    """Resolve context, checkout root, anchored path, and canonical path for file tools."""
+    if not _is_multi_repo():
+        if (early := _check_mode(mutation=mutation)) is not None:
+            return None, early
+        if err := _check_hgp_dir(file_path):
+            return None, err
+        try:
+            root = find_project_root(Path(file_path).parent)
+            canonical = canonical_file_path(file_path, root)
+        except ProjectRootError as exc:
+            return None, {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(exc)}
+        except PathOutsideRootError as exc:
+            return None, {"error": "PATH_OUTSIDE_ROOT", "message": str(exc)}
+        ctx = _get_context()
+        if err := _check_file_project(root, ctx):
+            return None, err
+        if project_root is not None and ctx.project_root is not None:
+            try:
+                explicit = _resolve_explicit_project_root(project_root)
+            except ProjectRootError as exc:
+                return None, {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(exc)}
+            if err := _check_file_project(explicit, ctx):
+                return None, err
+        return (ctx, root, Path(file_path), canonical), None
+
+    explicit_root: Path | None = None
+    if project_root is not None:
+        try:
+            explicit_root = _resolve_explicit_project_root(project_root)
+        except ProjectRootError as exc:
+            return None, {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(exc)}
+
+    is_abs = Path(file_path).is_absolute()
+    if is_abs:
+        path_obj = Path(file_path)
+    elif explicit_root is not None:
+        path_obj = _anchor_relative_path(file_path, explicit_root)
+    else:
+        default_root, err = _resolve_default_multi_repo_root()
+        if err is not None:
+            return None, err
+        assert default_root is not None
+        path_obj = _anchor_relative_path(file_path, default_root)
+
+    if err := _check_hgp_dir(str(path_obj)):
+        return None, err
+
+    if explicit_root is not None:
+        if not is_abs:
+            try:
+                canonical = canonical_file_path(path_obj, explicit_root)
+            except PathOutsideRootError as exc:
+                return None, {"error": "PATH_OUTSIDE_ROOT", "message": str(exc)}
+            try:
+                file_git_root = find_git_root(path_obj.parent)
+            except ProjectRootError:
+                file_git_root = explicit_root
+            if file_git_root.resolve() != explicit_root.resolve():
+                return None, {
+                    "error": "CROSS_REPO_OPERATION",
+                    "message": f"File belongs to project {file_git_root} but project_root is {explicit_root}.",
+                }
+            root = explicit_root
+        else:
+            try:
+                file_git_root = find_git_root(path_obj.parent)
+            except ProjectRootError:
+                file_git_root = explicit_root
+            if file_git_root.resolve() != explicit_root.resolve():
+                return None, {
+                    "error": "CROSS_REPO_OPERATION",
+                    "message": f"File belongs to project {file_git_root} but project_root is {explicit_root}.",
+                }
+            root = explicit_root
+            try:
+                canonical = canonical_file_path(path_obj, root)
+            except PathOutsideRootError as exc:
+                return None, {"error": "PATH_OUTSIDE_ROOT", "message": str(exc)}
+    else:
+        try:
+            root = find_git_root(path_obj.parent)
+        except ProjectRootError as exc:
+            env = os.environ.get("HGP_PROJECT_ROOT")
+            if env and (env_dir := Path(env).resolve()).is_dir():
+                root = env_dir
+            else:
+                return None, {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(exc)}
+        try:
+            canonical = canonical_file_path(path_obj, root)
+        except PathOutsideRootError as exc:
+            return None, {"error": "PATH_OUTSIDE_ROOT", "message": str(exc)}
+
+    if (early := _check_mode(mutation=mutation, project_root=root)) is not None:
+        return None, early
+    ctx = _get_context(root)
+    return (ctx, root, path_obj, canonical), None
+
+
 # ── MCP Tools ───────────────────────────────────────────────
 
 @mcp.tool()
@@ -250,10 +556,13 @@ def hgp_create_operation(
     metadata: dict[str, Any] | None = None,
     evidence_refs: list[dict[str, Any]] | None = None,
     verbose: bool = True,
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Create a new operation in the causal history DAG."""
-    if (early := _check_mode(mutation=True)) is not None:
+    ctx, early = _resolve_tool_context(mutation=True, project_root=project_root)
+    if early is not None:
         return early
+    assert ctx is not None
     if op_type not in _VALID_OP_TYPES:
         return {"error": "INVALID_OP_TYPE", "message": f"op_type must be one of {sorted(_VALID_OP_TYPES)}"}
 
@@ -267,7 +576,6 @@ def hgp_create_operation(
         except ValidationError as exc:
             return {"error": "INVALID_EVIDENCE_REF", "message": str(exc)}
 
-    ctx = _get_context()
     db = ctx.db
     cas = ctx.cas
 
@@ -433,6 +741,7 @@ def hgp_query_operations(
     limit: int = 100,
     file_path: str | None = None,
     scope: str = "repo",
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Query operations with optional filters.
 
@@ -441,15 +750,16 @@ def hgp_query_operations(
     (one shared history); scope="checkout" narrows to ops recorded from the active
     checkout. Ignored when op_id or file_path is given.
     """
-    if (early := _check_mode(mutation=False)) is not None:
+    ctx, early = _resolve_tool_context(mutation=False, project_root=project_root, file_path=file_path)
+    if early is not None:
         return early
+    assert ctx is not None
     if status is not None and status not in _VALID_STATUSES:
         return {"error": "INVALID_STATUS", "message": f"status must be one of {sorted(_VALID_STATUSES)}"}
     if scope not in _VALID_QUERY_SCOPES:
         return {"error": "INVALID_SCOPE", "message": f"scope must be one of {sorted(_VALID_QUERY_SCOPES)}"}
     limit = max(1, min(limit, _MAX_QUERY_LIMIT))
 
-    ctx = _get_context()
     db = ctx.db
     if op_id:
         op = db.get_operation(op_id)
@@ -468,10 +778,25 @@ def hgp_query_operations(
     canonical_fp = file_path
     if file_path is not None:
         try:
-            root = find_project_root(Path(file_path).parent)
+            if not _is_multi_repo():
+                anchored = Path(file_path)
+                root = find_project_root(anchored.parent)
+            else:
+                if Path(file_path).is_absolute():
+                    anchored = Path(file_path)
+                elif ctx.project_root is not None:
+                    anchored = _anchor_relative_path(file_path, ctx.project_root)
+                else:
+                    anchored = Path(file_path)
+                try:
+                    root = find_git_root(anchored.parent)
+                except ProjectRootError:
+                    if ctx.project_root is None:
+                        raise
+                    root = ctx.project_root
             if err := _check_history_project(root, ctx):
                 return err
-            canonical_fp = _file_key(canonical_file_path(file_path, root), root, ctx)
+            canonical_fp = _file_key(canonical_file_path(anchored, root), root, ctx)
         except (ProjectRootError, PathOutsideRootError) as exc:
             _log.debug("hgp_query_operations: file_path canonicalization failed, using raw path: %s", exc)
             # Results may be empty or incomplete if raw path doesn't match stored canonical paths
@@ -494,27 +819,125 @@ def hgp_query_operations(
 def hgp_file_history(
     file_path: str,
     limit: int = 50,
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Return operations recorded for a given file_path, most recent first."""
-    if (early := _check_mode(mutation=False)) is not None:
-        return early
     limit = max(1, min(limit, _MAX_QUERY_LIMIT))
-    ctx = _get_context()
-    db = ctx.db
-    # Canonicalize query path and map it to the stored (repo-relative) file key, so
-    # history recorded from any linked worktree of the repository is returned.
-    try:
-        root = find_project_root(Path(file_path).parent)
-        if err := _check_history_project(root, ctx):
+    if not _is_multi_repo():
+        if (early := _check_mode(mutation=False)) is not None:
+            return early
+        ctx = _get_context()
+        if project_root is not None and ctx.project_root is not None:
+            try:
+                explicit = _resolve_explicit_project_root(project_root)
+            except ProjectRootError as exc:
+                return {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(exc)}
+            if err := _check_history_project(explicit, ctx):
+                return err
+        db = ctx.db
+        # Canonicalize query path and map it to the stored (repo-relative) file key, so
+        # history recorded from any linked worktree of the repository is returned.
+        try:
+            root = find_project_root(Path(file_path).parent)
+            if err := _check_history_project(root, ctx):
+                return err
+            query_path = canonical_file_path(file_path, root)
+            key = _file_key(query_path, root, ctx)
+        except (ProjectRootError, PathOutsideRootError):
+            # Fall back to raw path for queries outside a project root (returns empty)
+            query_path = key = file_path
+        rows = db.get_ops_by_file_path(key, limit=limit)
+        ops = [dict(r) for r in rows]
+        # Use depth-based decay: most recent op (index 0) gets full weight, older ops decay.
+        _record_access_with_decay(db, [dict(op, depth=i) for i, op in enumerate(ops)])
+        return {"file_path": query_path, "operations": _present_ops(ops, ctx)}
+
+    explicit_root: Path | None = None
+    if project_root is not None:
+        try:
+            explicit_root = _resolve_explicit_project_root(project_root)
+        except ProjectRootError as exc:
+            return {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(exc)}
+
+    is_abs = Path(file_path).is_absolute()
+    if explicit_root is not None:
+        if (early := _check_mode(mutation=False, project_root=explicit_root)) is not None:
+            return early
+        ctx = _get_context(explicit_root)
+        anchored = Path(file_path) if is_abs else _anchor_relative_path(file_path, explicit_root)
+        try:
+            file_root = find_git_root(anchored.parent)
+            if err := _check_history_project(file_root, ctx):
+                return err
+            query_path = canonical_file_path(anchored, file_root)
+            key = _file_key(query_path, file_root, ctx)
+        except ProjectRootError:
+            try:
+                query_path = canonical_file_path(anchored, explicit_root)
+                key = _file_key(query_path, explicit_root, ctx)
+            except PathOutsideRootError:
+                query_path = key = file_path
+        except PathOutsideRootError:
+            query_path = key = file_path
+    elif is_abs:
+        anchored = Path(file_path)
+        try:
+            file_root = find_git_root(anchored.parent)
+        except ProjectRootError:
+            default_root, err = _resolve_default_multi_repo_root()
+            if err is not None:
+                return {
+                    "error": "PROJECT_ROOT_NOT_FOUND",
+                    "message": (
+                        f"No .git directory found above {anchored.parent} and no default "
+                        "project root could be inferred. Pass project_root explicitly."
+                    ),
+                }
+            assert default_root is not None
+            if (early := _check_mode(mutation=False, project_root=default_root)) is not None:
+                return early
+            ctx = _get_context(default_root)
+            try:
+                query_path = canonical_file_path(anchored, default_root)
+                key = _file_key(query_path, default_root, ctx)
+            except PathOutsideRootError:
+                query_path = key = file_path
+        else:
+            if (early := _check_mode(mutation=False, project_root=file_root)) is not None:
+                return early
+            ctx = _get_context(file_root)
+            try:
+                query_path = canonical_file_path(anchored, file_root)
+                key = _file_key(query_path, file_root, ctx)
+            except PathOutsideRootError:
+                query_path = key = file_path
+    else:
+        default_root, err = _resolve_default_multi_repo_root()
+        if err is not None:
             return err
-        query_path = canonical_file_path(file_path, root)
-        key = _file_key(query_path, root, ctx)
-    except (ProjectRootError, PathOutsideRootError):
-        # Fall back to raw path for queries outside a project root (returns empty)
-        query_path = key = file_path
+        assert default_root is not None
+        if (early := _check_mode(mutation=False, project_root=default_root)) is not None:
+            return early
+        ctx = _get_context(default_root)
+        anchored = _anchor_relative_path(file_path, default_root)
+        try:
+            file_root = find_git_root(anchored.parent)
+            if err := _check_history_project(file_root, ctx):
+                return err
+            query_path = canonical_file_path(anchored, file_root)
+            key = _file_key(query_path, file_root, ctx)
+        except ProjectRootError:
+            try:
+                query_path = canonical_file_path(anchored, default_root)
+                key = _file_key(query_path, default_root, ctx)
+            except PathOutsideRootError:
+                query_path = key = file_path
+        except PathOutsideRootError:
+            query_path = key = file_path
+
+    db = ctx.db
     rows = db.get_ops_by_file_path(key, limit=limit)
     ops = [dict(r) for r in rows]
-    # Use depth-based decay: most recent op (index 0) gets full weight, older ops decay.
     _record_access_with_decay(db, [dict(op, depth=i) for i, op in enumerate(ops)])
     return {"file_path": query_path, "operations": _present_ops(ops, ctx)}
 
@@ -525,12 +948,14 @@ def hgp_query_subgraph(
     direction: str = "ancestors",
     max_depth: int = 50,
     include_invalidated: bool = False,
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Traverse the causal subgraph from root_op_id."""
-    if (early := _check_mode(mutation=False)) is not None:
+    ctx, early = _resolve_tool_context(mutation=False, project_root=project_root)
+    if early is not None:
         return early
+    assert ctx is not None
     max_depth = max(1, min(max_depth, _MAX_SUBGRAPH_DEPTH))
-    ctx = _get_context()
     db = ctx.db
     # Use a single deferred transaction so chain_hash and ops come from the same snapshot.
     db.begin_deferred()
@@ -556,11 +981,13 @@ def hgp_acquire_lease(
     agent_id: str,
     subgraph_root_op_id: str,
     ttl_seconds: int = 300,
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Acquire a lease on a subgraph for optimistic concurrency."""
-    if (early := _check_mode(mutation=True)) is not None:
+    ctx, early = _resolve_tool_context(mutation=True, project_root=project_root)
+    if early is not None:
         return early
-    ctx = _get_context()
+    assert ctx is not None
     db = ctx.db
     lease_mgr = ctx.lease_mgr
     lease = lease_mgr.acquire(agent_id, subgraph_root_op_id, min(ttl_seconds, _MAX_TTL_SECONDS))
@@ -582,20 +1009,29 @@ def hgp_acquire_lease(
 
 
 @mcp.tool()
-def hgp_validate_lease(lease_id: str, extend: bool = True) -> dict[str, Any]:
+def hgp_validate_lease(
+    lease_id: str,
+    extend: bool = True,
+    project_root: str | None = None,
+) -> dict[str, Any]:
     """Validate (PING) a lease token before LLM compute."""
-    if (early := _check_mode(mutation=True)) is not None:
+    ctx, early = _resolve_tool_context(mutation=True, project_root=project_root)
+    if early is not None:
         return early
-    lease_mgr = _get_context().lease_mgr
-    return lease_mgr.validate(lease_id, extend=extend)
+    assert ctx is not None
+    return ctx.lease_mgr.validate(lease_id, extend=extend)
 
 
 @mcp.tool()
-def hgp_release_lease(lease_id: str) -> dict[str, Any]:
+def hgp_release_lease(
+    lease_id: str,
+    project_root: str | None = None,
+) -> dict[str, Any]:
     """Release a lease token explicitly."""
-    if (early := _check_mode(mutation=True)) is not None:
+    ctx, early = _resolve_tool_context(mutation=True, project_root=project_root)
+    if early is not None:
         return early
-    ctx = _get_context()
+    assert ctx is not None
     db = ctx.db
     lease_mgr = ctx.lease_mgr
     root_op_id = db.get_lease_root(lease_id)
@@ -608,14 +1044,20 @@ def hgp_release_lease(lease_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def hgp_set_memory_tier(op_id: str, tier: str) -> dict[str, Any]:
+def hgp_set_memory_tier(
+    op_id: str,
+    tier: str,
+    project_root: str | None = None,
+) -> dict[str, Any]:
     """Explicitly set the memory tier of an operation."""
-    if (early := _check_mode(mutation=True)) is not None:
+    ctx, early = _resolve_tool_context(mutation=True, project_root=project_root)
+    if early is not None:
         return early
+    assert ctx is not None
     valid = {"short_term", "long_term", "inactive"}
     if tier not in valid:
         return {"error": "INVALID_TIER", "valid_tiers": sorted(valid)}
-    db = _get_context().db
+    db = ctx.db
     found = db.set_memory_tier(op_id, tier)
     db.commit()
     if not found:
@@ -624,12 +1066,16 @@ def hgp_set_memory_tier(op_id: str, tier: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def hgp_get_artifact(object_hash: str) -> dict[str, Any]:
+def hgp_get_artifact(
+    object_hash: str,
+    project_root: str | None = None,
+) -> dict[str, Any]:
     """Retrieve blob content from CAS by hash."""
-    if (early := _check_mode(mutation=False)) is not None:
+    ctx, early = _resolve_tool_context(mutation=False, project_root=project_root)
+    if early is not None:
         return early
-    cas = _get_context().cas
-    data = cas.read(object_hash)
+    assert ctx is not None
+    data = ctx.cas.read(object_hash)
     if data is None:
         return {"error": "NOT_FOUND", "object_hash": object_hash}
     return {
@@ -644,11 +1090,14 @@ def hgp_anchor_git(
     op_id: str,
     git_commit_sha: str,
     repository: str | None = None,
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Link an HGP operation to a Git commit SHA."""
-    if (early := _check_mode(mutation=True)) is not None:
+    ctx, early = _resolve_tool_context(mutation=True, project_root=project_root)
+    if early is not None:
         return early
-    db = _get_context().db
+    assert ctx is not None
+    db = ctx.db
     if not _GIT_SHA_RE.fullmatch(git_commit_sha):
         return {"error": "INVALID_SHA", "message": "git_commit_sha must be 40 lowercase hex chars"}
     if not db.get_operation(op_id):
@@ -678,15 +1127,21 @@ def _hgp_dir_from_ctx(ctx: HGPContext) -> Path:
 
 
 @mcp.tool()
-def hgp_set_context(root_op_id: str, agent_id: str, session_id: str) -> dict[str, Any]:
+def hgp_set_context(
+    root_op_id: str,
+    agent_id: str,
+    session_id: str,
+    project_root: str | None = None,
+) -> dict[str, Any]:
     """Store a session root op so SubagentStart hooks can propagate it to subagents.
 
     Writes .hgp/context-{session_id}.json.  Safe under concurrent sessions —
     each session writes its own file.
     """
-    if (early := _check_mode(mutation=True)) is not None:
+    ctx, early = _resolve_tool_context(mutation=True, project_root=project_root)
+    if early is not None:
         return early
-    ctx = _get_context()
+    assert ctx is not None
     if not ctx.db.get_operation(root_op_id):
         return {"error": "OP_NOT_FOUND", "message": f"root_op_id not found: {root_op_id!r}"}
     hgp_dir = _hgp_dir_from_ctx(ctx)
@@ -702,16 +1157,21 @@ def hgp_set_context(root_op_id: str, agent_id: str, session_id: str) -> dict[str
 
 
 @mcp.tool()
-def hgp_get_context(session_id: str, consume_summaries: bool = True) -> dict[str, Any]:
+def hgp_get_context(
+    session_id: str,
+    consume_summaries: bool = True,
+    project_root: str | None = None,
+) -> dict[str, Any]:
     """Read the session root op and any pending subagent summaries.
 
     Returns {root_op_id, agent_id, age_seconds, subagent_summaries} or
     {status: "no_context"}.  When consume_summaries=True (default), summary
     files are deleted after reading so they are not returned twice.
     """
-    if (early := _check_mode(mutation=False)) is not None:
+    ctx, early = _resolve_tool_context(mutation=False, project_root=project_root)
+    if early is not None:
         return early
-    ctx = _get_context()
+    assert ctx is not None
     hgp_dir = _hgp_dir_from_ctx(ctx)
     path = _context_file_path(hgp_dir, session_id)
     if not path.exists():
@@ -748,11 +1208,15 @@ def hgp_get_context(session_id: str, consume_summaries: bool = True) -> dict[str
 
 
 @mcp.tool()
-def hgp_reconcile(dry_run: bool = False) -> dict[str, Any]:
+def hgp_reconcile(
+    dry_run: bool = False,
+    project_root: str | None = None,
+) -> dict[str, Any]:
     """Run crash recovery reconciler; also removes stale session context files (>24 h)."""
-    if (early := _check_mode(mutation=True)) is not None:
+    ctx, early = _resolve_tool_context(mutation=True, project_root=project_root)
+    if early is not None:
         return early
-    ctx = _get_context()
+    assert ctx is not None
     reconciler = ctx.reconciler
     report = reconciler.reconcile(dry_run=dry_run)
 
@@ -790,11 +1254,16 @@ def hgp_reconcile(dry_run: bool = False) -> dict[str, Any]:
 
 
 @mcp.tool()
-def hgp_get_evidence(op_id: str) -> dict[str, Any]:
+def hgp_get_evidence(
+    op_id: str,
+    project_root: str | None = None,
+) -> dict[str, Any]:
     """Return all operations that op_id cited as evidence."""
-    if (early := _check_mode(mutation=False)) is not None:
+    ctx, early = _resolve_tool_context(mutation=False, project_root=project_root)
+    if early is not None:
         return early
-    db = _get_context().db
+    assert ctx is not None
+    db = ctx.db
     try:
         if not db.get_operation(op_id):
             return {"error": "OP_NOT_FOUND", "message": f"Operation not found: {op_id!r}"}
@@ -805,11 +1274,16 @@ def hgp_get_evidence(op_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def hgp_get_citing_ops(op_id: str) -> dict[str, Any]:
+def hgp_get_citing_ops(
+    op_id: str,
+    project_root: str | None = None,
+) -> dict[str, Any]:
     """Return all operations that cited op_id as evidence (reverse direction)."""
-    if (early := _check_mode(mutation=False)) is not None:
+    ctx, early = _resolve_tool_context(mutation=False, project_root=project_root)
+    if early is not None:
         return early
-    db = _get_context().db
+    assert ctx is not None
+    db = ctx.db
     try:
         if not db.get_operation(op_id):
             return {"error": "OP_NOT_FOUND", "message": f"Operation not found: {op_id!r}"}
@@ -827,6 +1301,7 @@ def _record_file_op(
     parent_op_ids: list[str] | None,
     evidence_refs: list[dict[str, Any]] | None,
     initial_status: str = "PENDING",
+    ctx: HGPContext | None = None,
 ) -> dict[str, Any]:
     """Store content in CAS and insert an artifact operation. Returns {op_id}.
 
@@ -842,7 +1317,7 @@ def _record_file_op(
         except ValidationError as exc:
             return {"error": "INVALID_EVIDENCE_REF", "message": str(exc)}
 
-    ctx = _get_context()
+    ctx = ctx if ctx is not None else _get_context()
     db = ctx.db
     cas = ctx.cas
 
@@ -908,24 +1383,15 @@ def hgp_write_file(
     parent_op_ids: list[str] | None = None,
     evidence_refs: list[dict[str, Any]] | None = None,
     verbose: bool = True,
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Write (create or overwrite) a file and record it as an artifact operation."""
-    if (early := _check_mode(mutation=True)) is not None:
+    resolved, early = _resolve_file_tool(file_path, mutation=True, project_root=project_root)
+    if early is not None:
         return early
-    if err := _check_hgp_dir(file_path):
-        return err
-    try:
-        root = find_project_root(Path(file_path).parent)
-        canonical = canonical_file_path(file_path, root)
-    except ProjectRootError as e:
-        return {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(e)}
-    except PathOutsideRootError as e:
-        return {"error": "PATH_OUTSIDE_ROOT", "message": str(e)}
-    ctx = _get_context()
-    if err := _check_file_project(root, ctx):
-        return err
+    assert resolved is not None
+    ctx, root, path, canonical = resolved
 
-    path = Path(file_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     effective_reason = reason or f"CREATE {canonical}"
     result = _record_file_op(
@@ -936,6 +1402,7 @@ def hgp_write_file(
         parent_op_ids=parent_op_ids,
         evidence_refs=evidence_refs,
         initial_status="PENDING",
+        ctx=ctx,
     )
     if "error" in result:
         return result
@@ -945,7 +1412,7 @@ def hgp_write_file(
         _log.warning(
             "hgp_write_file filesystem write failed op_id=%s path=%r; "
             "PENDING op will be triaged by reconciler: %s",
-            result["op_id"], file_path, exc,
+            result["op_id"], str(path), exc,
         )
         return {"error": "FILESYSTEM_ERROR", "message": str(exc), "op_id": result["op_id"]}
     try:
@@ -968,24 +1435,15 @@ def hgp_append_file(
     parent_op_ids: list[str] | None = None,
     evidence_refs: list[dict[str, Any]] | None = None,
     verbose: bool = True,
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Append content to a file (creates it if absent) and record as artifact."""
-    if (early := _check_mode(mutation=True)) is not None:
+    resolved, early = _resolve_file_tool(file_path, mutation=True, project_root=project_root)
+    if early is not None:
         return early
-    if err := _check_hgp_dir(file_path):
-        return err
-    try:
-        root = find_project_root(Path(file_path).parent)
-        canonical = canonical_file_path(file_path, root)
-    except ProjectRootError as e:
-        return {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(e)}
-    except PathOutsideRootError as e:
-        return {"error": "PATH_OUTSIDE_ROOT", "message": str(e)}
-    ctx = _get_context()
-    if err := _check_file_project(root, ctx):
-        return err
+    assert resolved is not None
+    ctx, root, path, canonical = resolved
 
-    path = Path(file_path)
     # Compute post-append content in memory (no filesystem side effect yet)
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
     combined = existing + content
@@ -998,6 +1456,7 @@ def hgp_append_file(
         parent_op_ids=parent_op_ids,
         evidence_refs=evidence_refs,
         initial_status="PENDING",
+        ctx=ctx,
     )
     if "error" in result:
         return result
@@ -1009,7 +1468,7 @@ def hgp_append_file(
         _log.warning(
             "hgp_append_file filesystem write failed op_id=%s path=%r; "
             "PENDING op will be triaged by reconciler: %s",
-            result["op_id"], file_path, exc,
+            result["op_id"], str(path), exc,
         )
         return {"error": "FILESYSTEM_ERROR", "message": str(exc), "op_id": result["op_id"]}
     try:
@@ -1033,24 +1492,15 @@ def hgp_edit_file(
     parent_op_ids: list[str] | None = None,
     evidence_refs: list[dict[str, Any]] | None = None,
     verbose: bool = True,
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Replace the first (and only) occurrence of old_string with new_string."""
-    if (early := _check_mode(mutation=True)) is not None:
+    resolved, early = _resolve_file_tool(file_path, mutation=True, project_root=project_root)
+    if early is not None:
         return early
-    if err := _check_hgp_dir(file_path):
-        return err
-    try:
-        root = find_project_root(Path(file_path).parent)
-        canonical = canonical_file_path(file_path, root)
-    except ProjectRootError as e:
-        return {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(e)}
-    except PathOutsideRootError as e:
-        return {"error": "PATH_OUTSIDE_ROOT", "message": str(e)}
-    ctx = _get_context()
-    if err := _check_file_project(root, ctx):
-        return err
+    assert resolved is not None
+    ctx, root, path, canonical = resolved
 
-    path = Path(file_path)
     if not path.exists():
         return {"error": "FILE_NOT_FOUND", "message": f"{file_path} does not exist"}
 
@@ -1071,6 +1521,7 @@ def hgp_edit_file(
         parent_op_ids=parent_op_ids,
         evidence_refs=evidence_refs,
         initial_status="PENDING",
+        ctx=ctx,
     )
     if "error" in result:
         return result
@@ -1080,7 +1531,7 @@ def hgp_edit_file(
         _log.warning(
             "hgp_edit_file filesystem write failed op_id=%s path=%r; "
             "PENDING op will be triaged by reconciler: %s",
-            result["op_id"], file_path, exc,
+            result["op_id"], str(path), exc,
         )
         return {"error": "FILESYSTEM_ERROR", "message": str(exc), "op_id": result["op_id"]}
     try:
@@ -1101,24 +1552,15 @@ def hgp_delete_file(
     previous_op_id: str | None = None,
     reason: str | None = None,
     verbose: bool = True,
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Delete a file and record an invalidation operation."""
-    if (early := _check_mode(mutation=True)) is not None:
+    resolved, early = _resolve_file_tool(file_path, mutation=True, project_root=project_root)
+    if early is not None:
         return early
-    if err := _check_hgp_dir(file_path):
-        return err
-    try:
-        root = find_project_root(Path(file_path).parent)
-        canonical = canonical_file_path(file_path, root)
-    except ProjectRootError as e:
-        return {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(e)}
-    except PathOutsideRootError as e:
-        return {"error": "PATH_OUTSIDE_ROOT", "message": str(e)}
-    ctx = _get_context()
-    if err := _check_file_project(root, ctx):
-        return err
+    assert resolved is not None
+    ctx, root, path, canonical = resolved
 
-    path = Path(file_path)
     if path.is_symlink():
         return {"error": "SYMLINK_NOT_SUPPORTED", "message": f"{file_path} is a symlink; HGP does not track symlinks"}
     if not path.exists():
@@ -1194,25 +1636,59 @@ def hgp_move_file(
     reason: str | None = None,
     evidence_refs: list[dict[str, Any]] | None = None,
     verbose: bool = True,
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Move/rename a file: invalidates old path op, creates new artifact op."""
-    if (early := _check_mode(mutation=True)) is not None:
-        return early
-    if err := _check_hgp_dir(old_path) or _check_hgp_dir(new_path):
-        return err
-    try:
-        root = find_project_root(Path(old_path).parent)
-        canonical_old = canonical_file_path(old_path, root)
-        canonical_new = canonical_file_path(new_path, root)
-    except ProjectRootError as e:
-        return {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(e)}
-    except PathOutsideRootError as e:
-        return {"error": "PATH_OUTSIDE_ROOT", "message": str(e)}
-    ctx = _get_context()
-    if err := _check_file_project(root, ctx):
-        return err
+    if not _is_multi_repo():
+        if (early := _check_mode(mutation=True)) is not None:
+            return early
+        if err := _check_hgp_dir(old_path) or _check_hgp_dir(new_path):
+            return err
+        try:
+            root = find_project_root(Path(old_path).parent)
+            canonical_old = canonical_file_path(old_path, root)
+            canonical_new = canonical_file_path(new_path, root)
+        except ProjectRootError as e:
+            return {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(e)}
+        except PathOutsideRootError as e:
+            return {"error": "PATH_OUTSIDE_ROOT", "message": str(e)}
+        ctx = _get_context()
+        if err := _check_file_project(root, ctx):
+            return err
+        if project_root is not None and ctx.project_root is not None:
+            try:
+                explicit = _resolve_explicit_project_root(project_root)
+            except ProjectRootError as exc:
+                return {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(exc)}
+            if err := _check_file_project(explicit, ctx):
+                return err
+        src = Path(old_path)
+        dst = Path(new_path)
+    else:
+        if err := _check_hgp_dir(old_path) or _check_hgp_dir(new_path):
+            return err
+        resolved, early = _resolve_file_tool(old_path, mutation=True, project_root=project_root)
+        if early is not None:
+            return early
+        assert resolved is not None
+        ctx, root, src, canonical_old = resolved
+        dst = Path(new_path) if Path(new_path).is_absolute() else _anchor_relative_path(new_path, root)
+        if err := _check_hgp_dir(str(dst)):
+            return err
+        try:
+            canonical_new = canonical_file_path(dst, root)
+        except PathOutsideRootError as exc:
+            return {"error": "PATH_OUTSIDE_ROOT", "message": str(exc)}
+        try:
+            new_git_root = find_git_root(dst.parent)
+        except ProjectRootError:
+            new_git_root = root
+        if new_git_root.resolve() != root.resolve():
+            return {
+                "error": "CROSS_REPO_OPERATION",
+                "message": f"Destination belongs to project {new_git_root} but source belongs to {root}.",
+            }
 
-    src = Path(old_path)
     if src.is_symlink():
         return {"error": "SYMLINK_NOT_SUPPORTED", "message": f"{old_path} is a symlink; HGP does not track symlinks"}
     if not src.exists():
@@ -1250,7 +1726,6 @@ def hgp_move_file(
         if latest:
             resolved_previous_op_id = dict(latest[0])["op_id"]
 
-    dst = Path(new_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     content_bytes = src.read_bytes()
     try:
@@ -1355,13 +1830,13 @@ _MODE_USAGE = (
 )
 
 
-def _read_mode() -> str:
+def _read_mode(project_root: Path | None = None) -> str:
     """Return current HGP mode: 'on', 'advisory', or 'off'. Default: 'on'.
 
     Reads <project_root>/.hgp/mode. Returns 'on' if absent or no project root.
     """
     try:
-        ctx = _get_context()
+        ctx = _get_context() if project_root is None else _get_context(project_root)
         if ctx.project_root is None:
             return "on"
         hgp_root = ctx.storage_root if isinstance(ctx.storage_root, Path) else ctx.project_root
@@ -1376,6 +1851,27 @@ def _read_mode() -> str:
     return "on"
 
 
+def _check_initialized_for(project_root: Path) -> dict[str, Any] | None:
+    """Return HGP_NOT_INITIALIZED unless HGP is enabled for ``project_root``."""
+    key = project_root.resolve()
+    with _context_lock:
+        if key in _contexts:
+            cached = _contexts[key]
+            if _is_context_live(cached):
+                return None
+            _contexts.pop(key)
+            cached.db.close()
+    if os.environ.get("HGP_GLOBAL_MODE"):
+        return None
+    storage_root = find_storage_root(key)
+    if (storage_root / ".hgp").is_dir() or (key / ".hgp").is_dir():
+        return None
+    return {
+        "error": "HGP_NOT_INITIALIZED",
+        "message": f"HGP is not enabled for {storage_root}. Run `hgp init` to enable it.",
+    }
+
+
 def _check_initialized() -> dict[str, Any] | None:
     """Return HGP_NOT_INITIALIZED unless HGP is enabled for the current checkout.
 
@@ -1386,13 +1882,7 @@ def _check_initialized() -> dict[str, Any] | None:
     """
     global _ctx
     if _ctx is not None:
-        if _ctx.storage_root is None or _ctx.db_identity is None:
-            return None
-        try:
-            current = (_ctx.storage_root / ".hgp" / "hgp.db").stat()
-        except (FileNotFoundError, NotADirectoryError):
-            current = None
-        if current is not None and os.path.samestat(current, _ctx.db_identity):
+        if _is_context_live(_ctx):
             return None
         _ctx.db.close()
         _ctx = None
@@ -1413,7 +1903,7 @@ def _check_initialized() -> dict[str, Any] | None:
     }
 
 
-def _check_mode(mutation: bool = True) -> dict[str, Any] | None:
+def _check_mode(mutation: bool = True, project_root: Path | None = None) -> dict[str, Any] | None:
     """Return an early-exit response if the current mode disables this call.
 
     mutation=True  → advisory mode blocks (HGP_ADVISORY), off mode blocks (HGP_DISABLED)
@@ -1421,26 +1911,31 @@ def _check_mode(mutation: bool = True) -> dict[str, Any] | None:
 
     Returns None if the call should proceed normally.
     """
-    if (not_initialized := _check_initialized()) is not None:
-        return not_initialized
-    mode = _read_mode()
+    if project_root is None:
+        if (not_initialized := _check_initialized()) is not None:
+            return not_initialized
+        mode = _read_mode()
+    else:
+        if (not_initialized := _check_initialized_for(project_root)) is not None:
+            return not_initialized
+        mode = _read_mode(project_root)
     if mode == "off":
         return {"status": "HGP_DISABLED", "message": "HGP is disabled. Run `hgp mode on` to resume."}
     if mode == "advisory" and mutation:
         return {"status": "HGP_ADVISORY", "message": "HGP is in advisory mode. Recording skipped."}
     if mutation:
-        return _check_worktree_id()
+        return _check_worktree_id(project_root)
     return None
 
 
-def _check_worktree_id() -> dict[str, Any] | None:
+def _check_worktree_id(project_root: Path | None = None) -> dict[str, Any] | None:
     """Refuse mutations in a linked worktree that has no HGP worktree ID.
 
     Without an ID its records would belong to no checkout (a reused path cannot
     prove ownership), so checkout history, pending recovery and move predecessors
     would silently miss them. Assignment is retried first: the cause may be fixed.
     """
-    ctx = _get_context()
+    ctx = _get_context() if project_root is None else _get_context(project_root)
     linked = _linked_checkout_root(ctx)
     if linked is None or ctx.reconciler.checkout_id is not None:
         return None
@@ -1579,7 +2074,10 @@ subagent's context automatically. Subagents should use
 
 Antigravity (agy) has no SubagentStart event: use the conversation id from the
 `[HGP] This conversation's id is ...` start-of-session message as `session_id`.
-A hook then puts the root op in front of every `invoke_subagent` prompt.
+When HGP runs with `--multi-repo`, also pass the `project_root` path shown in
+that message to non-file HGP tools (`hgp_create_operation`, `hgp_set_context`,
+`hgp_query_operations`, etc.). A hook then puts both the root op and
+`project_root` in front of every `invoke_subagent` prompt.
 <!-- hgp-instructions-end -->"""
 
 
@@ -2083,7 +2581,7 @@ def _install_mcp(client: str, scope: str, python: str) -> tuple[bool, str]:
         cli = shutil.which("agy")
         if not cli:
             return False, "agy CLI not found — skipping MCP registration"
-        cmd = [cli, "mcp", "add", "hgp", python, "-m", "hgp.server"]  # adds or updates
+        cmd = [cli, "mcp", "add", "hgp", "--", python, "-m", "hgp.server", "--multi-repo"]  # adds or updates
     else:
         return False, f"unknown client: {client}"
 
@@ -3057,6 +3555,7 @@ def run() -> None:
 
     Usage:
         hgp                          # start MCP server (stdio)
+        hgp --multi-repo             # start MCP server in multi-repository routing mode
         hgp init                     # enable HGP for this repository (creates .hgp/)
         hgp install                  # register MCP + install hooks + inject instructions
         hgp install --claude         # Claude Code only
@@ -3103,6 +3602,20 @@ def run() -> None:
     elif args and args[0] == "import":
         _hgp_import(args[1:])
     else:
+        global _multi_repo_flag
+        unknown = [a for a in args if a != "--multi-repo"]
+        if unknown:
+            print(f"hgp: unknown argument(s): {' '.join(unknown)}", file=sys.stderr)
+            print(run.__doc__ or "", file=sys.stderr)
+            sys.exit(1)
+        if "--multi-repo" in args:
+            _multi_repo_flag = True
+        if _is_multi_repo() and os.environ.get("HGP_PROJECT_ROOT"):
+            _log.warning(
+                "HGP_PROJECT_ROOT is set alongside multi-repo mode; explicit file_path "
+                "and project_root arguments take precedence and HGP_PROJECT_ROOT is used "
+                "only as a fallback when neither is provided."
+            )
         mcp.run()
 
 

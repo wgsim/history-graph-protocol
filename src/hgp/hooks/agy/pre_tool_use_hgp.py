@@ -507,7 +507,8 @@ def _main() -> None:
     if name == "invoke_subagent":
         state = _agy_state()
         if state is not None and not _paused(start):
-            prompt = state.subagent_prompt(args, event.get("conversationId"), state.hgp_dirs(_session_root(start)))
+            root = _session_root(start)
+            prompt = state.subagent_prompt(args, event.get("conversationId"), state.hgp_dirs(root), project_root=root)
             if prompt is not None:
                 _respond(
                     "ask",

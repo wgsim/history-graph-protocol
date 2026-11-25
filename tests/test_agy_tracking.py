@@ -681,7 +681,8 @@ def test_the_prompt_is_prefixed_with_the_root_op(tmp_path: Path) -> None:
     _context(repo)
     new = _overwritten(_run(PRE, _sub(repo), tmp_path))["Prompt"]
     assert new == (
-        f'{PREFIX} {ROOT_OP}. Use parent_op_ids=["{ROOT_OP}"] for all hgp_* calls in this subagent.'
+        f'{PREFIX} {ROOT_OP}. Use parent_op_ids=["{ROOT_OP}"] for all hgp_* calls in this subagent, '
+        f"and pass project_root={json.dumps(str(repo))} to non-file HGP tools."
         "\n\nReply with the single word PONG."
     )
 
@@ -877,6 +878,51 @@ def test_session_start_follows_global_mode(tmp_path: Path) -> None:
 @pytest.mark.parametrize("stdin", ["", "not json{", "[]", "null", "42"])
 def test_session_start_fails_open_on_bad_input(tmp_path: Path, stdin: str) -> None:
     assert _silent(_run(SESSION, stdin, tmp_path))
+
+
+def test_session_start_includes_escaped_project_root_from_subdir(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, name='repo "with" spaces')
+    sub = repo / "nested" / "dir"
+    sub.mkdir(parents=True)
+    event = _start(repo, cwd=str(sub), workspacePaths=[str(sub)])
+    out = _json(_run(SESSION, event, tmp_path))
+    msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    expected = json.dumps(str(repo))
+    assert f"The project root is {expected};" in msg
+    assert f"pass project_root={expected} to non-file HGP tools" in msg
+
+
+def test_session_start_skips_nonprintable_project_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hgp.hooks.agy import agy_state, session_start_hgp
+
+    repo = _repo(tmp_path)
+    monkeypatch.setattr(agy_state, "session_root", lambda _start: Path("/tmp/bad\nroot"))
+    monkeypatch.setattr(agy_state, "enabled", lambda _start: True)
+    monkeypatch.setattr(agy_state, "paused", lambda _start: False)
+    payload = json.dumps(_start(repo))
+    monkeypatch.setattr("sys.stdin", type("_S", (), {"read": lambda self: payload})())
+    msg = session_start_hgp._message()
+    assert msg is not None
+    assert "project_root=" not in msg
+
+
+def test_subagent_prompt_project_root_variants(tmp_path: Path) -> None:
+    from hgp.hooks.agy import agy_state
+
+    repo = _repo(tmp_path, name='my "repo"')
+    _context(repo)
+    args = {"Prompt": "Do work", "TypeName": "general"}
+    without_root = agy_state.subagent_prompt(args, "conv-1", [repo / ".hgp"])
+    assert without_root == (
+        f'{PREFIX} {ROOT_OP}. Use parent_op_ids=["{ROOT_OP}"] for all hgp_* calls in this subagent.\n\nDo work'
+    )
+    with_root = agy_state.subagent_prompt(args, "conv-1", [repo / ".hgp"], project_root=repo)
+    assert with_root == (
+        f'{PREFIX} {ROOT_OP}. Use parent_op_ids=["{ROOT_OP}"] for all hgp_* calls in this subagent, '
+        f"and pass project_root={json.dumps(str(repo))} to non-file HGP tools.\n\nDo work"
+    )
+    bad_root = agy_state.subagent_prompt(args, "conv-1", [repo / ".hgp"], project_root=Path("/tmp/bad\nroot"))
+    assert bad_root == without_root
 
 
 # ── Never allow, fail open, standalone ───────────────────────────────────────
