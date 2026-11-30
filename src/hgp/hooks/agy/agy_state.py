@@ -211,7 +211,7 @@ def subagent_prompt(
     if conv is None:
         return None
     root_clause = ""
-    if project_root is not None:
+    if project_root is not None and not os.environ.get("HGP_GLOBAL_MODE"):
         root_str = str(project_root.resolve())
         if root_str and all(ch.isprintable() for ch in root_str):
             root_clause = f", and pass project_root={json.dumps(root_str)} to non-file HGP tools"

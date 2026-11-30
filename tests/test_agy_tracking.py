@@ -906,12 +906,15 @@ def test_session_start_skips_nonprintable_project_root(tmp_path: Path, monkeypat
     assert "project_root=" not in msg
 
 
-def test_subagent_prompt_project_root_variants(tmp_path: Path) -> None:
+def test_subagent_prompt_project_root_variants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from hgp.hooks.agy import agy_state
 
     repo = _repo(tmp_path, name='my "repo"')
     _context(repo)
     args = {"Prompt": "Do work", "TypeName": "general"}
+    monkeypatch.delenv("HGP_GLOBAL_MODE", raising=False)
     without_root = agy_state.subagent_prompt(args, "conv-1", [repo / ".hgp"])
     assert without_root == (
         f'{PREFIX} {ROOT_OP}. Use parent_op_ids=["{ROOT_OP}"] for all hgp_* calls in this subagent.\n\nDo work'
@@ -923,6 +926,16 @@ def test_subagent_prompt_project_root_variants(tmp_path: Path) -> None:
     )
     bad_root = agy_state.subagent_prompt(args, "conv-1", [repo / ".hgp"], project_root=Path("/tmp/bad\nroot"))
     assert bad_root == without_root
+    monkeypatch.setenv("HGP_GLOBAL_MODE", "1")
+    assert agy_state.subagent_prompt(args, "conv-1", [repo / ".hgp"], project_root=repo) == without_root
+
+
+def test_session_start_global_mode_omits_project_root_hint(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    out = _json(_run(SESSION, _start(repo, "conv-1"), tmp_path, HGP_GLOBAL_MODE="1"))
+    msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "conv-1" in msg
+    assert "project_root=" not in msg
 
 
 # ── Never allow, fail open, standalone ───────────────────────────────────────

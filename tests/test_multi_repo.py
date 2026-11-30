@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import subprocess
+from collections import OrderedDict
 from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -59,10 +62,13 @@ def _init_repo(path: Path, *, opt_in: bool = True) -> Path:
 @pytest.fixture
 def isolated_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Path]:
     """Reset server singletons/pools and run with a neutral non-git cwd."""
-    orig_ctx = server_module._ctx
-    orig_flag = server_module._multi_repo_flag
-    server_module._close_all_contexts()
-    server_module._multi_repo_flag = False
+    with server_module._context_lock:
+        orig_ctx = server_module._ctx
+        orig_contexts = server_module._contexts
+        orig_flag = server_module._multi_repo_flag
+        server_module._ctx = None
+        server_module._contexts = OrderedDict()
+        server_module._multi_repo_flag = False
     monkeypatch.delenv("HGP_MULTI_REPO", raising=False)
     monkeypatch.delenv("HGP_PROJECT_ROOT", raising=False)
     monkeypatch.delenv("HGP_GLOBAL_MODE", raising=False)
@@ -70,11 +76,14 @@ def isolated_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator
     neutral = tmp_path / "neutral_cwd"
     neutral.mkdir(exist_ok=True)
     monkeypatch.chdir(neutral)
-    yield neutral
-
-    server_module._close_all_contexts()
-    server_module._ctx = orig_ctx
-    server_module._multi_repo_flag = orig_flag
+    try:
+        yield neutral
+    finally:
+        server_module._close_all_contexts()
+        with server_module._context_lock:
+            server_module._ctx = orig_ctx
+            server_module._contexts = orig_contexts
+            server_module._multi_repo_flag = orig_flag
 
 
 @pytest.fixture
@@ -510,3 +519,391 @@ def test_cli_run_multi_repo_flag_and_unknown_arg(
     assert exc.value.code == 1
     assert "unknown argument" in capsys.readouterr().err
     mock_run_bad.assert_not_called()
+
+
+# ── Audit regression fixes ──────────────────────────────────────────────────
+
+def test_worktree_path_reuse_after_move_rebuilds_context(multi_repo: Path, tmp_path: Path) -> None:
+    main = _init_repo(tmp_path / "main")
+    wt = tmp_path / "wt"
+    _git(main, "worktree", "add", "-q", str(wt), "-b", "branch-old")
+    wt = wt.resolve()
+
+    old_op = hgp_write_file(str(wt / "f.txt"), "old", "agy")
+    assert old_op["status"] == "COMPLETED"
+    old_ctx = server_module._contexts[wt]
+    old_id = old_ctx.reconciler.checkout_id
+    assert old_id is not None
+
+    moved = tmp_path / "moved_wt"
+    _git(main, "worktree", "move", str(wt), str(moved))
+    _git(main, "worktree", "add", "-q", str(wt), "-b", "branch-new")
+    assert not server_module._is_context_live(old_ctx)
+
+    new_op = hgp_write_file(str(wt / "f.txt"), "new", "agy")
+    assert new_op["status"] == "COMPLETED"
+    new_ctx = server_module._contexts[wt]
+    assert new_ctx is not old_ctx
+    assert old_ctx.db._conn is None
+    assert new_ctx.reconciler.checkout_id is not None
+    assert new_ctx.reconciler.checkout_id != old_id
+    meta = json.loads(new_ctx.db.get_operation(new_op["op_id"])["metadata"])["hgp_checkout"]
+    assert meta["branch"] == "branch-new"
+    assert meta["id"] == new_ctx.reconciler.checkout_id
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores permissions")
+def test_worktree_path_reuse_with_unwritable_gitdir_refuses_mutation(
+    multi_repo: Path, tmp_path: Path,
+) -> None:
+    main = _init_repo(tmp_path / "main")
+    wt = tmp_path / "wt"
+    _git(main, "worktree", "add", "-q", str(wt), "-b", "first")
+    wt = wt.resolve()
+
+    assert hgp_write_file(str(wt / "f.txt"), "first", "agy")["status"] == "COMPLETED"
+    old_ctx = server_module._contexts[wt]
+
+    _git(main, "worktree", "remove", "--force", str(wt))
+    _git(main, "worktree", "add", "-q", str(wt), "-b", "replacement")
+    repl_gitdir = server_module.find_linked_worktree_gitdir(wt)
+    assert repl_gitdir is not None
+    assert not server_module._is_context_live(old_ctx)
+
+    mode = repl_gitdir.stat().st_mode
+    repl_gitdir.chmod(0o555)
+    try:
+        err = hgp_write_file(str(wt / "g.txt"), "blocked", "agy")
+        assert err["error"] == "WORKTREE_ID_UNAVAILABLE"
+        assert not (wt / "g.txt").exists()
+    finally:
+        repl_gitdir.chmod(mode)
+
+
+def test_worktree_path_reused_by_different_repo_evicts_old_context(
+    multi_repo: Path, tmp_path: Path,
+) -> None:
+    main_a = _init_repo(tmp_path / "main_a")
+    wt = tmp_path / "shared_path"
+    _git(main_a, "worktree", "add", "-q", str(wt), "-b", "feat")
+    wt = wt.resolve()
+
+    op_a = hgp_write_file(str(wt / "a.txt"), "repo-a", "agy")
+    assert op_a["status"] == "COMPLETED"
+
+    _git(main_a, "worktree", "remove", "--force", str(wt))
+    _init_repo(wt, opt_in=False)
+    assert hgp_create_operation(op_type="hypothesis", agent_id="agy", project_root=str(wt))["error"] == (
+        "HGP_NOT_INITIALIZED"
+    )
+
+    (wt / ".hgp").mkdir()
+    op_b = hgp_write_file(str(wt / "b.txt"), "repo-b", "agy")
+    assert op_b["status"] == "COMPLETED"
+    assert server_module._get_context(wt).db.get_operation(op_b["op_id"]) is not None
+    assert server_module._get_context(main_a).db.get_operation(op_b["op_id"]) is None
+
+
+@pytest.mark.parametrize("nested_mode", ["uninit", "off"])
+def test_symlink_into_nested_repo_blocked_across_all_file_tools(
+    multi_repo: Path, tmp_path: Path, nested_mode: str,
+) -> None:
+    outer = _init_repo(tmp_path / "outer")
+    nested = _init_repo(outer / "nested", opt_in=(nested_mode == "off"))
+    if nested_mode == "off":
+        (nested / ".hgp" / "mode").write_text("off\n", encoding="utf-8")
+
+    target = nested / "secret.txt"
+    target.write_text("original", encoding="utf-8")
+    link = outer / "escape.txt"
+    link.symlink_to(target)
+
+    for proj_arg in (None, str(outer)):
+        assert hgp_write_file(str(link), "pwn", "agy", project_root=proj_arg)["error"] == "CROSS_REPO_OPERATION"
+        assert hgp_append_file(str(link), "pwn", "agy", project_root=proj_arg)["error"] == "CROSS_REPO_OPERATION"
+        assert (
+            hgp_edit_file(str(link), "original", "pwn", "agy", project_root=proj_arg)["error"]
+            == "CROSS_REPO_OPERATION"
+        )
+        assert hgp_file_history(str(link), project_root=proj_arg)["error"] == "CROSS_REPO_OPERATION"
+        assert hgp_query_operations(file_path=str(link), project_root=proj_arg)["error"] == "CROSS_REPO_OPERATION"
+
+    src = outer / "src.txt"
+    assert hgp_write_file(str(src), "keep", "agy")["status"] == "COMPLETED"
+    dst_link = outer / "dst_link.txt"
+    dst_link.symlink_to(nested / "moved_target.txt")
+    assert hgp_move_file(str(src), str(dst_link), "agy")["error"] == "CROSS_REPO_OPERATION"
+
+    dir_link = outer / "dir_link"
+    dir_link.symlink_to(nested)
+    assert hgp_move_file(str(src), str(dir_link / "moved2.txt"), "agy")["error"] == "CROSS_REPO_OPERATION"
+    assert src.read_text(encoding="utf-8") == "keep"
+
+    assert target.read_text(encoding="utf-8") == "original"
+    if nested_mode == "uninit":
+        assert not (nested / ".hgp").exists()
+    else:
+        assert not (nested / ".hgp" / "hgp.db").exists()
+
+    # Benign intra-repo symlink remains permitted
+    real_in_outer = outer / "real.txt"
+    real_in_outer.write_text("hello", encoding="utf-8")
+    intra_link = outer / "alias.txt"
+    intra_link.symlink_to(real_in_outer)
+    assert hgp_edit_file(str(intra_link), "hello", "world", "agy")["status"] == "COMPLETED"
+    assert real_in_outer.read_text(encoding="utf-8") == "world"
+
+
+def test_off_and_advisory_modes_have_no_startup_side_effects(
+    multi_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_off = _init_repo(tmp_path / "repo_off")
+    (repo_off / ".hgp" / "mode").write_text("off\n", encoding="utf-8")
+
+    # Cold off repo: must not create hgp.db or cache context
+    assert hgp_query_operations(project_root=str(repo_off))["status"] == "HGP_DISABLED"
+    assert hgp_write_file(str(repo_off / "a.txt"), "x", "agy")["status"] == "HGP_DISABLED"
+    assert not (repo_off / ".hgp" / "hgp.db").exists()
+    assert repo_off not in server_module._contexts
+
+    # Cold advisory repo mutation: must not create hgp.db or cache context
+    repo_adv = _init_repo(tmp_path / "repo_adv")
+    (repo_adv / ".hgp" / "mode").write_text("advisory\n", encoding="utf-8")
+    assert hgp_write_file(str(repo_adv / "a.txt"), "x", "agy")["status"] == "HGP_ADVISORY"
+    assert not (repo_adv / ".hgp" / "hgp.db").exists()
+    assert repo_adv not in server_module._contexts
+
+    # Warm off repo after LRU eviction: must not expire leases or reconcile pending ops
+    repo_warm = _init_repo(tmp_path / "repo_warm")
+    op_root = hgp_create_operation(op_type="hypothesis", agent_id="agy", project_root=str(repo_warm))
+    lease = hgp_acquire_lease("agy", op_root["op_id"], ttl_seconds=60, project_root=str(repo_warm))
+    (repo_warm / "pending.txt").write_text("content", encoding="utf-8")
+    op_pend = hgp_write_file(str(repo_warm / "pending.txt"), "content", "agy")
+    ctx_warm = server_module._contexts[repo_warm]
+    past = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+    old_ts = (datetime.now(timezone.utc) - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    ctx_warm.db.execute("UPDATE leases SET expires_at = ? WHERE lease_id = ?", (past, lease["lease_id"]))
+    ctx_warm.db.execute(
+        "UPDATE operations SET status = 'PENDING', created_at = ? WHERE op_id = ?",
+        (old_ts, op_pend["op_id"]),
+    )
+    ctx_warm.db.commit()
+
+    monkeypatch.setattr(server_module, "_MAX_MULTI_REPO_CONTEXTS", 1)
+    other = _init_repo(tmp_path / "other")
+    assert hgp_create_operation(op_type="hypothesis", agent_id="agy", project_root=str(other))["status"] == "COMPLETED"
+    assert repo_warm not in server_module._contexts
+
+    (repo_warm / ".hgp" / "mode").write_text("off\n", encoding="utf-8")
+    assert hgp_query_operations(project_root=str(repo_warm))["status"] == "HGP_DISABLED"
+    assert hgp_write_file(str(repo_warm / "b.txt"), "y", "agy")["status"] == "HGP_DISABLED"
+    assert repo_warm not in server_module._contexts
+
+    # Verify DB state was completely untouched while mode was off
+    (repo_warm / ".hgp" / "mode").write_text("on\n", encoding="utf-8")
+    from hgp.db import Database
+
+    db = Database(repo_warm / ".hgp" / "hgp.db")
+    db.initialize()
+    try:
+        lease_row = db.execute("SELECT status FROM leases WHERE lease_id = ?", (lease["lease_id"],)).fetchone()
+        assert lease_row["status"] == "ACTIVE"
+        assert db.get_operation(op_pend["op_id"])["status"] == "PENDING"
+    finally:
+        db.close()
+
+
+def test_explicit_initialized_git_subdir_and_boundaries(multi_repo: Path, tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo", opt_in=False)
+    sub = repo / "sub"
+    (sub / ".hgp").mkdir(parents=True)
+    sub = sub.resolve()
+
+    op = hgp_create_operation(op_type="hypothesis", agent_id="agy", project_root=str(sub))
+    assert op["status"] == "COMPLETED"
+    assert (sub / ".hgp" / "hgp.db").is_file()
+    assert not (repo / ".hgp").exists()
+
+    assert hgp_write_file("rel.txt", "rel", "agy", project_root=str(sub))["status"] == "COMPLETED"
+    assert hgp_write_file(str(sub / "abs.txt"), "abs", "agy", project_root=str(sub))["status"] == "COMPLETED"
+    assert len(hgp_file_history("rel.txt", project_root=str(sub))["operations"]) == 1
+    assert len(hgp_query_operations(file_path=str(sub / "abs.txt"), project_root=str(sub))["operations"]) == 1
+    assert hgp_move_file("rel.txt", "rel2.txt", "agy", project_root=str(sub))["status"] == "COMPLETED"
+
+    # Outside sub (in enclosing repo): blocked
+    assert hgp_write_file("../outer.txt", "x", "agy", project_root=str(sub))["error"] == "PATH_OUTSIDE_ROOT"
+    assert hgp_write_file(str(repo / "README.md"), "x", "agy", project_root=str(sub))["error"] == "PATH_OUTSIDE_ROOT"
+    assert hgp_file_history(str(repo / "README.md"), project_root=str(sub))["error"] == "CROSS_REPO_OPERATION"
+
+    # Nested git repo inside sub: blocked
+    nested = _init_repo(sub / "nested")
+    assert hgp_write_file("nested/n.txt", "n", "agy", project_root=str(sub))["error"] == "CROSS_REPO_OPERATION"
+    assert hgp_write_file(str(nested / "n.txt"), "n", "agy", project_root=str(sub))["error"] == "CROSS_REPO_OPERATION"
+
+    # Even when enclosing repo also has .hgp/, explicit project_root=sub stays isolated to sub
+    (repo / ".hgp").mkdir()
+    sub_only = hgp_create_operation(op_type="hypothesis", agent_id="agy", project_root=str(sub))
+    assert server_module._get_context(sub).db.get_operation(sub_only["op_id"]) is not None
+    assert server_module._get_context(repo).db.get_operation(sub_only["op_id"]) is None
+
+
+def test_non_git_cwd_relative_file_tools_without_project_root(
+    multi_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plain = tmp_path / "plain"
+    (plain / ".hgp").mkdir(parents=True)
+    plain = plain.resolve()
+    monkeypatch.chdir(plain)
+
+    w = hgp_write_file("note.txt", "v1", "agy")
+    assert w["status"] == "COMPLETED"
+    assert hgp_edit_file("note.txt", "v1", "v2", "agy")["status"] == "COMPLETED"
+    assert (plain / "note.txt").read_text(encoding="utf-8") == "v2"
+    assert len(hgp_file_history("note.txt")["operations"]) == 2
+    assert len(hgp_query_operations(file_path="note.txt")["operations"]) == 2
+    assert server_module._get_context(plain).db.get_operation(w["op_id"])["file_path"] == "note.txt"
+
+
+@pytest.fixture
+def preexisting_server_state(tmp_path: Path) -> Iterator[None]:
+    repo_single = _init_repo(tmp_path / "pre_single")
+    repo_pool = _init_repo(tmp_path / "pre_pool")
+    with server_module._context_lock:
+        orig_ctx = server_module._ctx
+        orig_contexts = server_module._contexts
+        pre_ctx = server_module._build_context(repo_single, repo_single)
+        pre_pool = server_module._build_context(repo_pool, repo_pool)
+        server_module._ctx = pre_ctx
+        server_module._contexts = OrderedDict({repo_pool: pre_pool})
+    try:
+        yield
+        # Verified after isolated_server tears down (LIFO fixture teardown order)
+        assert server_module._ctx is pre_ctx
+        assert pre_ctx.db._conn is not None
+        assert repo_pool in server_module._contexts
+        assert server_module._contexts[repo_pool] is pre_pool
+        assert pre_pool.db._conn is not None
+    finally:
+        with server_module._context_lock:
+            try:
+                if server_module._ctx is not None:
+                    server_module._ctx.db.close()
+            finally:
+                for ctx in server_module._contexts.values():
+                    ctx.db.close()
+                server_module._ctx = orig_ctx
+                server_module._contexts = orig_contexts
+
+
+def test_isolated_server_preserves_preexisting_state(
+    preexisting_server_state: None, isolated_server: Path, tmp_path: Path,
+) -> None:
+    server_module._multi_repo_flag = True
+    temp_repo = _init_repo(tmp_path / "temp_repo")
+    assert hgp_create_operation(op_type="hypothesis", agent_id="agy", project_root=str(temp_repo))["status"] == (
+        "COMPLETED"
+    )
+    assert list(server_module._contexts.keys()) == [temp_repo]
+
+
+def test_case_insensitive_hgp_dir_blocked(
+    isolated_server: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server_module._multi_repo_flag = True
+    repo = _init_repo(tmp_path / "repo")
+    (repo / ".hgp" / "mode").write_text("on\n", encoding="utf-8")
+    src = repo / "src.txt"
+    src.write_text("keep", encoding="utf-8")
+    alias = repo / "link_to_hgp"
+    alias.symlink_to(repo / ".HGP" / "mode")
+
+    assert hgp_write_file(str(repo / ".HGP" / "mode"), "off", "agy")["error"] == "HGP_INTERNAL_PATH"
+    assert hgp_write_file(".Hgp/evil.txt", "x", "agy", project_root=str(repo))["error"] == "HGP_INTERNAL_PATH"
+    assert hgp_append_file(str(repo / ".HGP" / "mode"), "x", "agy")["error"] == "HGP_INTERNAL_PATH"
+    assert hgp_edit_file(str(repo / ".HGP" / "mode"), "on", "off", "agy")["error"] == "HGP_INTERNAL_PATH"
+    assert hgp_delete_file(str(repo / ".HGP" / "mode"), "agy")["error"] == "HGP_INTERNAL_PATH"
+    assert hgp_move_file(str(src), str(repo / ".HGP" / "moved.txt"), "agy")["error"] == "HGP_INTERNAL_PATH"
+    assert hgp_write_file(str(alias), "off", "agy")["error"] == "HGP_INTERNAL_PATH"
+
+    # Single-repo mode also blocks mixed-case .HGP paths
+    server_module._multi_repo_flag = False
+    monkeypatch.chdir(repo)
+    assert hgp_write_file(str(repo / ".HGP" / "mode"), "off", "agy")["error"] == "HGP_INTERNAL_PATH"
+    server_module._multi_repo_flag = True
+
+    assert (repo / ".hgp" / "mode").read_text(encoding="utf-8") == "on\n"
+    assert not (repo / ".hgp" / "evil.txt").exists()
+    assert src.read_text(encoding="utf-8") == "keep"
+
+    # Benign dot-prefixed dir merely starting with .hgp remains allowed
+    assert hgp_write_file(str(repo / ".hgp_notes" / "a.txt"), "ok", "agy")["status"] == "COMPLETED"
+
+
+def test_omitted_project_root_abs_file_prefers_active_initialized_subdir(
+    multi_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _init_repo(tmp_path / "repo", opt_in=False)
+    sub = repo / "sub"
+    (sub / ".hgp").mkdir(parents=True)
+    sub = sub.resolve()
+    other = _init_repo(tmp_path / "other")
+
+    # Case A: repo uninitialized, cwd=sub -> absolute & relative paths both hit sub/.hgp
+    monkeypatch.chdir(sub)
+    w_abs = hgp_write_file(str(sub / "a.txt"), "one", "agy")
+    w_rel = hgp_write_file("b.txt", "two", "agy")
+    assert w_abs["status"] == "COMPLETED" and w_rel["status"] == "COMPLETED"
+    assert len(hgp_file_history(str(sub / "a.txt"))["operations"]) == 1
+    assert len(hgp_file_history("a.txt")["operations"]) == 1
+    assert len(hgp_query_operations(file_path=str(sub / "b.txt"))["operations"]) == 1
+    assert not (repo / ".hgp").exists()
+
+    # Case B: both repo/.hgp and repo/sub/.hgp exist, HGP_PROJECT_ROOT=sub -> no split-brain
+    (repo / ".hgp").mkdir()
+    monkeypatch.setenv("HGP_PROJECT_ROOT", str(sub))
+    w_env_abs = hgp_write_file(str(sub / "shared.txt"), "three", "agy")
+    assert w_env_abs["status"] == "COMPLETED"
+    assert [o["op_id"] for o in hgp_file_history("shared.txt")["operations"]] == [w_env_abs["op_id"]]
+    assert [o["op_id"] for o in hgp_file_history(str(sub / "shared.txt"))["operations"]] == [w_env_abs["op_id"]]
+    assert [o["op_id"] for o in hgp_query_operations(file_path=str(sub / "shared.txt"))["operations"]] == [
+        w_env_abs["op_id"]
+    ]
+    assert server_module._get_context(repo).db.get_operation(w_env_abs["op_id"]) is None
+
+    # External repo and nested repo inside sub still isolate correctly
+    w_ext = hgp_write_file(str(other / "x.txt"), "ext", "agy")
+    assert w_ext["status"] == "COMPLETED"
+    assert server_module._get_context(other).db.get_operation(w_ext["op_id"]) is not None
+    assert server_module._get_context(sub).db.get_operation(w_ext["op_id"]) is None
+
+    nested = _init_repo(sub / "nested", opt_in=False)
+    (nested / "secret.txt").write_text("s", encoding="utf-8")
+    assert hgp_write_file(str(nested / "secret.txt"), "pwn", "agy")["error"] == "HGP_NOT_INITIALIZED"
+    esc = sub / "esc.txt"
+    esc.symlink_to(nested / "secret.txt")
+    assert hgp_write_file(str(esc), "pwn", "agy")["error"] == "CROSS_REPO_OPERATION"
+
+
+def test_abs_file_outside_git_from_neutral_cwd_consistent_error(multi_repo: Path, tmp_path: Path) -> None:
+    outside = str(tmp_path / "outside.txt")
+    assert hgp_write_file(outside, "x", "agy")["error"] == "PROJECT_ROOT_NOT_FOUND"
+    assert hgp_file_history(outside)["error"] == "PROJECT_ROOT_NOT_FOUND"
+    assert hgp_query_operations(file_path=outside)["error"] == "PROJECT_ROOT_NOT_FOUND"
+
+
+def test_is_context_live_returns_false_on_db_oserror(
+    multi_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    assert hgp_create_operation(op_type="hypothesis", agent_id="agy", project_root=str(repo))["status"] == "COMPLETED"
+    ctx = server_module._contexts[repo]
+    db_file = repo / ".hgp" / "hgp.db"
+    orig_stat = Path.stat
+
+    def failing_stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == db_file:
+            raise PermissionError("simulated unreadable db")
+        return orig_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", failing_stat)
+    assert not server_module._is_context_live(ctx)

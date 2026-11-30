@@ -43,6 +43,7 @@ from hgp.project import (
     find_git_root,
     find_project_root,
     find_storage_root,
+    read_worktree_id,
 )
 from hgp.reconciler import Reconciler
 
@@ -113,6 +114,8 @@ class HGPContext:
     project_root: Path | None  # active checkout root; None = global mode
     storage_root: Path | None = None  # shared repository root for .hgp/
     db_identity: os.stat_result | None = None  # detect a moved or replaced live store
+    worktree_gitdir: Path | None = None
+    worktree_gitdir_identity: os.stat_result | None = None
 
 
 _ctx: HGPContext | None = None
@@ -135,14 +138,31 @@ class LegacyWorktreeHistoryError(RuntimeError):
 
 
 def _is_context_live(ctx: HGPContext) -> bool:
-    """Return True if the context's checkout dir and SQLite store file are still live."""
+    """Return True if checkout dir, worktree registration, and SQLite store are live."""
     if ctx.storage_root is None or ctx.db_identity is None:
         return True
-    if ctx.project_root is not None and not ctx.project_root.is_dir():
-        return False
+    if ctx.project_root is not None:
+        if not ctx.project_root.is_dir():
+            return False
+        resolved_project = ctx.project_root.resolve()
+        if find_storage_root(resolved_project).resolve() != ctx.storage_root.resolve():
+            return False
+        current_gitdir = find_linked_worktree_gitdir(resolved_project)
+        if current_gitdir != ctx.worktree_gitdir:
+            return False
+        if current_gitdir is not None:
+            if ctx.worktree_gitdir_identity is not None:
+                try:
+                    current_gitdir_stat = current_gitdir.stat()
+                except OSError:
+                    return False
+                if not os.path.samestat(current_gitdir_stat, ctx.worktree_gitdir_identity):
+                    return False
+            if read_worktree_id(current_gitdir) != ctx.reconciler.checkout_id:
+                return False
     try:
         current = (ctx.storage_root / ".hgp" / "hgp.db").stat()
-    except (FileNotFoundError, NotADirectoryError):
+    except OSError:
         return False
     return os.path.samestat(current, ctx.db_identity)
 
@@ -203,6 +223,14 @@ def _build_context(project_root: Path | None, storage_root: Path | None) -> HGPC
         db.expire_leases()
         db.commit()
         db_identity = (hgp_dir / "hgp.db").stat()
+        resolved_project = project_root.resolve() if project_root is not None else None
+        worktree_gitdir = find_linked_worktree_gitdir(resolved_project) if resolved_project is not None else None
+        worktree_gitdir_identity: os.stat_result | None = None
+        if worktree_gitdir is not None:
+            try:
+                worktree_gitdir_identity = worktree_gitdir.stat()
+            except OSError:
+                worktree_gitdir_identity = None
         startup_report = reconciler.reconcile()
         if startup_report.errors:
             _log.warning("startup reconcile reported errors: %s", startup_report.errors)
@@ -212,6 +240,7 @@ def _build_context(project_root: Path | None, storage_root: Path | None) -> HGPC
     return HGPContext(
         db=db, cas=cas, lease_mgr=lease_mgr, reconciler=reconciler,
         project_root=project_root, storage_root=storage_root, db_identity=db_identity,
+        worktree_gitdir=worktree_gitdir, worktree_gitdir_identity=worktree_gitdir_identity,
     )
 
 
@@ -336,6 +365,14 @@ def _present_ops(ops: list[dict[str, Any]], ctx: HGPContext) -> list[dict[str, A
     return out
 
 
+def _expected_git_owner(path: Path) -> Path | None:
+    """Return the nearest Git checkout root owning ``path``, or None outside Git."""
+    try:
+        return find_git_root(path)
+    except ProjectRootError:
+        return None
+
+
 def _resolve_explicit_project_root(raw_root: str) -> Path:
     """Resolve an explicit ``project_root`` argument to a checkout root."""
     if not raw_root or not raw_root.strip():
@@ -346,6 +383,8 @@ def _resolve_explicit_project_root(raw_root: str) -> Path:
     resolved = candidate.resolve()
     if not resolved.exists():
         raise ProjectRootError(f"project_root does not exist: {raw_root!r}")
+    if resolved.is_dir() and (resolved / ".hgp").is_dir():
+        return resolved
     start = resolved if resolved.is_dir() else resolved.parent
     try:
         return find_git_root(start)
@@ -365,12 +404,13 @@ def _resolve_default_multi_repo_root() -> tuple[Path | None, dict[str, Any] | No
             "error": "PROJECT_ROOT_NOT_FOUND",
             "message": f"HGP_PROJECT_ROOT={env!r} is not a directory",
         }
+    cwd = Path.cwd().resolve()
+    if (cwd / ".hgp").is_dir():
+        return cwd, None
     try:
-        return find_git_root(Path.cwd()), None
+        return find_git_root(cwd), None
     except ProjectRootError:
-        cwd = Path.cwd().resolve()
-        if (cwd / ".hgp").is_dir():
-            return cwd, None
+        pass
     return None, {
         "error": "PROJECT_ROOT_REQUIRED",
         "message": (
@@ -378,6 +418,30 @@ def _resolve_default_multi_repo_root() -> tuple[Path | None, dict[str, Any] | No
             f"could be inferred from cwd ({Path.cwd()}). Pass project_root=\"<path-to-repo>\" explicitly."
         ),
     }
+
+
+def _resolve_abs_file_root(path_obj: Path) -> Path | None:
+    """Resolve multi-repo root for an absolute ``file_path`` when ``project_root`` is omitted.
+
+    Prefers an active default root (``HGP_PROJECT_ROOT`` or initialized ``cwd``) when
+    ``path_obj`` resolves inside it under the same Git checkout owner, preventing
+    split-brain history for initialized Git subdirectories while still routing external
+    absolute paths to their own repository.
+    """
+    default_root, err = _resolve_default_multi_repo_root()
+    if err is None and default_root is not None and (default_root / ".hgp").is_dir():
+        try:
+            canonical_file_path(path_obj, default_root)
+        except PathOutsideRootError:
+            pass
+        else:
+            expected_git = _expected_git_owner(default_root)
+            if _expected_git_owner(path_obj.parent) == expected_git:
+                return default_root
+    parent_git = _expected_git_owner(path_obj.parent)
+    if parent_git is not None:
+        return parent_git
+    return default_root if err is None else None
 
 
 def _anchor_relative_path(raw_path: str, base_root: Path) -> Path:
@@ -420,12 +484,13 @@ def _resolve_tool_context(
         except ProjectRootError as exc:
             return None, {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(exc)}
     elif file_path is not None and Path(file_path).is_absolute():
-        try:
-            target_root = find_git_root(Path(file_path).parent)
-        except ProjectRootError:
-            target_root, err = _resolve_default_multi_repo_root()
-            if err is not None:
-                return None, err
+        abs_path = Path(file_path)
+        target_root = _resolve_abs_file_root(abs_path)
+        if target_root is None:
+            return None, {
+                "error": "PROJECT_ROOT_NOT_FOUND",
+                "message": f"No .git directory found above {abs_path.parent}. Pass project_root explicitly.",
+            }
     else:
         target_root, err = _resolve_default_multi_repo_root()
         if err is not None:
@@ -435,6 +500,40 @@ def _resolve_tool_context(
     if (early := _check_mode(mutation=mutation, project_root=target_root)) is not None:
         return None, early
     return _get_context(target_root), None
+
+
+def _resolve_multi_repo_history_key(
+    file_path: str,
+    ctx: HGPContext,
+) -> tuple[str, str] | dict[str, Any]:
+    """Validate ownership and return ``(query_path, db_key)`` for multi-repo read tools."""
+    if ctx.project_root is None:
+        return file_path, file_path
+    base = ctx.project_root.resolve()
+    anchored = Path(file_path) if Path(file_path).is_absolute() else _anchor_relative_path(file_path, base)
+    expected_git = _expected_git_owner(base)
+    try:
+        query_path = canonical_file_path(anchored, base)
+    except PathOutsideRootError:
+        target_git = _expected_git_owner(anchored.resolve().parent)
+        if target_git is not None:
+            if err := _check_history_project(target_git, ctx):
+                return err
+            try:
+                query_path = canonical_file_path(anchored, target_git)
+                return query_path, _file_key(query_path, target_git, ctx)
+            except PathOutsideRootError:
+                pass
+        return file_path, file_path
+    parent_git = _expected_git_owner(anchored.parent)
+    target_git = _expected_git_owner(Path(query_path).parent)
+    if parent_git != expected_git or target_git != expected_git:
+        owner = target_git if target_git != expected_git else parent_git
+        return {
+            "error": "CROSS_REPO_OPERATION",
+            "message": f"File belongs to project {owner or Path(query_path).parent} but project_root is {base}.",
+        }
+    return query_path, _file_key(query_path, base, ctx)
 
 
 def _resolve_file_tool(
@@ -475,6 +574,7 @@ def _resolve_file_tool(
             return None, {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(exc)}
 
     is_abs = Path(file_path).is_absolute()
+    default_root: Path | None = None
     if is_abs:
         path_obj = Path(file_path)
     elif explicit_root is not None:
@@ -489,50 +589,62 @@ def _resolve_file_tool(
     if err := _check_hgp_dir(str(path_obj)):
         return None, err
 
-    if explicit_root is not None:
-        if not is_abs:
-            try:
-                canonical = canonical_file_path(path_obj, explicit_root)
-            except PathOutsideRootError as exc:
-                return None, {"error": "PATH_OUTSIDE_ROOT", "message": str(exc)}
-            try:
-                file_git_root = find_git_root(path_obj.parent)
-            except ProjectRootError:
-                file_git_root = explicit_root
-            if file_git_root.resolve() != explicit_root.resolve():
-                return None, {
-                    "error": "CROSS_REPO_OPERATION",
-                    "message": f"File belongs to project {file_git_root} but project_root is {explicit_root}.",
-                }
-            root = explicit_root
-        else:
-            try:
-                file_git_root = find_git_root(path_obj.parent)
-            except ProjectRootError:
-                file_git_root = explicit_root
-            if file_git_root.resolve() != explicit_root.resolve():
-                return None, {
-                    "error": "CROSS_REPO_OPERATION",
-                    "message": f"File belongs to project {file_git_root} but project_root is {explicit_root}.",
-                }
-            root = explicit_root
-            try:
-                canonical = canonical_file_path(path_obj, root)
-            except PathOutsideRootError as exc:
-                return None, {"error": "PATH_OUTSIDE_ROOT", "message": str(exc)}
-    else:
+    pinned_root = explicit_root if explicit_root is not None else default_root
+    if not is_abs:
+        assert pinned_root is not None
         try:
-            root = find_git_root(path_obj.parent)
-        except ProjectRootError as exc:
-            env = os.environ.get("HGP_PROJECT_ROOT")
-            if env and (env_dir := Path(env).resolve()).is_dir():
-                root = env_dir
-            else:
-                return None, {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(exc)}
+            canonical = canonical_file_path(path_obj, pinned_root)
+        except PathOutsideRootError as exc:
+            return None, {"error": "PATH_OUTSIDE_ROOT", "message": str(exc)}
+        expected_git = _expected_git_owner(pinned_root)
+        parent_git = _expected_git_owner(path_obj.parent)
+        target_git = _expected_git_owner(Path(canonical).parent)
+        if parent_git != expected_git or target_git != expected_git:
+            owner = target_git if target_git != expected_git else parent_git
+            return None, {
+                "error": "CROSS_REPO_OPERATION",
+                "message": (
+                    f"File belongs to project {owner or Path(canonical).parent} "
+                    f"but project_root is {pinned_root}."
+                ),
+            }
+        root = pinned_root
+    elif explicit_root is not None:
+        expected_git = _expected_git_owner(explicit_root)
+        parent_git = _expected_git_owner(path_obj.parent)
+        target_git = _expected_git_owner(path_obj.resolve().parent)
+        if (parent_git is not None and parent_git != expected_git) or (
+            target_git is not None and target_git != expected_git
+        ):
+            owner = target_git if (target_git is not None and target_git != expected_git) else parent_git
+            return None, {
+                "error": "CROSS_REPO_OPERATION",
+                "message": f"File belongs to project {owner} but project_root is {explicit_root}.",
+            }
+        root = explicit_root
         try:
             canonical = canonical_file_path(path_obj, root)
         except PathOutsideRootError as exc:
             return None, {"error": "PATH_OUTSIDE_ROOT", "message": str(exc)}
+    else:
+        resolved_root = _resolve_abs_file_root(path_obj)
+        if resolved_root is None:
+            return None, {
+                "error": "PROJECT_ROOT_NOT_FOUND",
+                "message": f"No .git directory found above {path_obj.parent}. Pass project_root explicitly.",
+            }
+        root = resolved_root
+        try:
+            canonical = canonical_file_path(path_obj, root)
+        except PathOutsideRootError as exc:
+            return None, {"error": "PATH_OUTSIDE_ROOT", "message": str(exc)}
+        expected_git = _expected_git_owner(root)
+        target_git = _expected_git_owner(Path(canonical).parent)
+        if target_git != expected_git:
+            return None, {
+                "error": "CROSS_REPO_OPERATION",
+                "message": f"File belongs to project {target_git} but resolved root is {root}.",
+            }
 
     if (early := _check_mode(mutation=mutation, project_root=root)) is not None:
         return None, early
@@ -777,29 +889,21 @@ def hgp_query_operations(
     # Canonicalize file_path filter so it matches stored file keys
     canonical_fp = file_path
     if file_path is not None:
-        try:
-            if not _is_multi_repo():
+        if not _is_multi_repo():
+            try:
                 anchored = Path(file_path)
                 root = find_project_root(anchored.parent)
-            else:
-                if Path(file_path).is_absolute():
-                    anchored = Path(file_path)
-                elif ctx.project_root is not None:
-                    anchored = _anchor_relative_path(file_path, ctx.project_root)
-                else:
-                    anchored = Path(file_path)
-                try:
-                    root = find_git_root(anchored.parent)
-                except ProjectRootError:
-                    if ctx.project_root is None:
-                        raise
-                    root = ctx.project_root
-            if err := _check_history_project(root, ctx):
-                return err
-            canonical_fp = _file_key(canonical_file_path(anchored, root), root, ctx)
-        except (ProjectRootError, PathOutsideRootError) as exc:
-            _log.debug("hgp_query_operations: file_path canonicalization failed, using raw path: %s", exc)
-            # Results may be empty or incomplete if raw path doesn't match stored canonical paths
+                if err := _check_history_project(root, ctx):
+                    return err
+                canonical_fp = _file_key(canonical_file_path(anchored, root), root, ctx)
+            except (ProjectRootError, PathOutsideRootError) as exc:
+                _log.debug("hgp_query_operations: file_path canonicalization failed, using raw path: %s", exc)
+                # Results may be empty or incomplete if raw path doesn't match stored canonical paths
+        else:
+            resolved_key = _resolve_multi_repo_history_key(file_path, ctx)
+            if isinstance(resolved_key, dict):
+                return resolved_key
+            _, canonical_fp = resolved_key
     # A file path already pins the checkout; global mode has no checkout to scope to.
     scope_checkout = scope == "checkout" and file_path is None and isinstance(ctx.project_root, Path)
     linked_root = _linked_checkout_root(ctx) if scope_checkout else None
@@ -852,88 +956,36 @@ def hgp_file_history(
         _record_access_with_decay(db, [dict(op, depth=i) for i, op in enumerate(ops)])
         return {"file_path": query_path, "operations": _present_ops(ops, ctx)}
 
-    explicit_root: Path | None = None
+    target_root: Path | None
     if project_root is not None:
         try:
-            explicit_root = _resolve_explicit_project_root(project_root)
+            target_root = _resolve_explicit_project_root(project_root)
         except ProjectRootError as exc:
             return {"error": "PROJECT_ROOT_NOT_FOUND", "message": str(exc)}
-
-    is_abs = Path(file_path).is_absolute()
-    if explicit_root is not None:
-        if (early := _check_mode(mutation=False, project_root=explicit_root)) is not None:
-            return early
-        ctx = _get_context(explicit_root)
-        anchored = Path(file_path) if is_abs else _anchor_relative_path(file_path, explicit_root)
-        try:
-            file_root = find_git_root(anchored.parent)
-            if err := _check_history_project(file_root, ctx):
-                return err
-            query_path = canonical_file_path(anchored, file_root)
-            key = _file_key(query_path, file_root, ctx)
-        except ProjectRootError:
-            try:
-                query_path = canonical_file_path(anchored, explicit_root)
-                key = _file_key(query_path, explicit_root, ctx)
-            except PathOutsideRootError:
-                query_path = key = file_path
-        except PathOutsideRootError:
-            query_path = key = file_path
-    elif is_abs:
-        anchored = Path(file_path)
-        try:
-            file_root = find_git_root(anchored.parent)
-        except ProjectRootError:
-            default_root, err = _resolve_default_multi_repo_root()
-            if err is not None:
-                return {
-                    "error": "PROJECT_ROOT_NOT_FOUND",
-                    "message": (
-                        f"No .git directory found above {anchored.parent} and no default "
-                        "project root could be inferred. Pass project_root explicitly."
-                    ),
-                }
-            assert default_root is not None
-            if (early := _check_mode(mutation=False, project_root=default_root)) is not None:
-                return early
-            ctx = _get_context(default_root)
-            try:
-                query_path = canonical_file_path(anchored, default_root)
-                key = _file_key(query_path, default_root, ctx)
-            except PathOutsideRootError:
-                query_path = key = file_path
-        else:
-            if (early := _check_mode(mutation=False, project_root=file_root)) is not None:
-                return early
-            ctx = _get_context(file_root)
-            try:
-                query_path = canonical_file_path(anchored, file_root)
-                key = _file_key(query_path, file_root, ctx)
-            except PathOutsideRootError:
-                query_path = key = file_path
+    elif Path(file_path).is_absolute():
+        abs_path = Path(file_path)
+        target_root = _resolve_abs_file_root(abs_path)
+        if target_root is None:
+            return {
+                "error": "PROJECT_ROOT_NOT_FOUND",
+                "message": (
+                    f"No .git directory found above {abs_path.parent} and no default "
+                    "project root could be inferred. Pass project_root explicitly."
+                ),
+            }
     else:
-        default_root, err = _resolve_default_multi_repo_root()
+        target_root, err = _resolve_default_multi_repo_root()
         if err is not None:
             return err
-        assert default_root is not None
-        if (early := _check_mode(mutation=False, project_root=default_root)) is not None:
-            return early
-        ctx = _get_context(default_root)
-        anchored = _anchor_relative_path(file_path, default_root)
-        try:
-            file_root = find_git_root(anchored.parent)
-            if err := _check_history_project(file_root, ctx):
-                return err
-            query_path = canonical_file_path(anchored, file_root)
-            key = _file_key(query_path, file_root, ctx)
-        except ProjectRootError:
-            try:
-                query_path = canonical_file_path(anchored, default_root)
-                key = _file_key(query_path, default_root, ctx)
-            except PathOutsideRootError:
-                query_path = key = file_path
-        except PathOutsideRootError:
-            query_path = key = file_path
+
+    assert target_root is not None
+    if (early := _check_mode(mutation=False, project_root=target_root)) is not None:
+        return early
+    ctx = _get_context(target_root)
+    resolved_key = _resolve_multi_repo_history_key(file_path, ctx)
+    if isinstance(resolved_key, dict):
+        return resolved_key
+    query_path, key = resolved_key
 
     db = ctx.db
     rows = db.get_ops_by_file_path(key, limit=limit)
@@ -1679,14 +1731,17 @@ def hgp_move_file(
             canonical_new = canonical_file_path(dst, root)
         except PathOutsideRootError as exc:
             return {"error": "PATH_OUTSIDE_ROOT", "message": str(exc)}
-        try:
-            new_git_root = find_git_root(dst.parent)
-        except ProjectRootError:
-            new_git_root = root
-        if new_git_root.resolve() != root.resolve():
+        expected_git = _expected_git_owner(root)
+        new_parent_git = _expected_git_owner(dst.parent)
+        new_target_git = _expected_git_owner(Path(canonical_new).parent)
+        if new_parent_git != expected_git or new_target_git != expected_git:
+            owner = new_target_git if new_target_git != expected_git else new_parent_git
             return {
                 "error": "CROSS_REPO_OPERATION",
-                "message": f"Destination belongs to project {new_git_root} but source belongs to {root}.",
+                "message": (
+                    f"Destination belongs to project {owner or Path(canonical_new).parent} "
+                    f"but source belongs to {root}."
+                ),
             }
 
     if src.is_symlink():
@@ -1833,10 +1888,23 @@ _MODE_USAGE = (
 def _read_mode(project_root: Path | None = None) -> str:
     """Return current HGP mode: 'on', 'advisory', or 'off'. Default: 'on'.
 
-    Reads <project_root>/.hgp/mode. Returns 'on' if absent or no project root.
+    Reads <storage_root>/.hgp/mode. Returns 'on' if absent or no project root.
     """
+    if project_root is not None:
+        if os.environ.get("HGP_GLOBAL_MODE"):
+            return "on"
+        try:
+            storage_root = find_storage_root(project_root.resolve())
+            mode_file = storage_root / ".hgp" / "mode"
+            if mode_file.exists():
+                val = mode_file.read_text().strip()
+                return val if val in _VALID_MODES else "on"
+        except Exception:
+            pass
+        return "on"
+
     try:
-        ctx = _get_context() if project_root is None else _get_context(project_root)
+        ctx = _get_context()
         if ctx.project_root is None:
             return "on"
         hgp_root = ctx.storage_root if isinstance(ctx.storage_root, Path) else ctx.project_root
@@ -1960,11 +2028,12 @@ def _check_hgp_dir(file_path: str) -> dict[str, Any] | None:
     Agents must not write directly into .hgp/ — that directory is reserved for
     HGP internals (database, content store, mode file, etc.).
     """
+    candidates: list[tuple[str, ...]] = [Path(os.path.normpath(file_path)).parts]
     try:
-        parts = Path(file_path).resolve().parts
+        candidates.append(Path(file_path).resolve().parts)
     except Exception:
-        parts = Path(file_path).parts
-    if ".hgp" in parts:
+        pass
+    if any(part.casefold() == ".hgp" for parts in candidates for part in parts):
         return {
             "error": "HGP_INTERNAL_PATH",
             "message": (
